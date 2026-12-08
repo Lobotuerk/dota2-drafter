@@ -223,6 +223,7 @@ data/
 checkpoints/
 checkpoints_test/
 /models/
+/.research-archive/
 # Weights and Biases
 wandb/
 wandb-debug.log

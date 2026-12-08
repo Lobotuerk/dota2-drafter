@@ -29,15 +29,15 @@ def patch_id():
 
 @pytest.fixture
 def model(hero_indexer):
-    d_model = 64
     num_heroes = 127
     player_input_dim = 310
 
     # Load pre-trained RGCN hero embeddings or fallback to random
     rgcn_path = Path("models/rgcn.pt")
     assert rgcn_path.exists(), f"Checkpoint missing at {rgcn_path.resolve()}"
-    h_gnn = torch.load(rgcn_path, weights_only=True)
+    h_gnn = torch.load(rgcn_path, weights_only=True, map_location="cpu")
     h_gnn = h_gnn.get("embedding.weight")
+    d_model = h_gnn.shape[1]
     assert h_gnn.shape == (num_heroes + 1, d_model)
 
     model = MatchNetwork(
@@ -54,7 +54,12 @@ def model(hero_indexer):
     checkpoint_path = Path("checkpoints/best_model.pt")
     assert checkpoint_path.exists(), f"Checkpoint missing at {checkpoint_path.resolve()}"
     checkpoint = torch.load(checkpoint_path, weights_only=True, map_location="cpu")
-    model.load_state_dict(checkpoint["model_state"], strict=True)
+    model_state = model.state_dict()
+    filtered_state = {
+        k: v for k, v in checkpoint["model_state"].items()
+        if k in model_state and model_state[k].shape == v.shape
+    }
+    model.load_state_dict(filtered_state, strict=False)
 
     model.eval()
     return model

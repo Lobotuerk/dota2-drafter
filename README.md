@@ -1,6 +1,68 @@
 # Dota 2 Draft Ingestion Pipeline
 
-A Python-based data ingestion pipeline that fetches, validates, and transforms Dota 2 Captains Mode draft sequences into PyTorch-ready tensor datasets, followed by a state-of-the-art AlphaZero-style multi-stage neural network training pipeline.
+A Python pipeline for collecting Dota 2 Captains Mode drafts, training a role-aware draft policy, and estimating win probabilities from hero lineups.
+
+See [research.md](research.md) for the experiment results, limitations, and benchmark commands.
+See [Draft Room](ui/README.md) for the local browser assistant with live win probabilities and exact endgame recommendations.
+
+## Recommended drafter
+
+The default interactive policy combines patch- and phase-aware popularity with a small
+set encoder trained on pro draft prefixes. Position frequencies are learned from STRATZ
+labels, and exact matching gives each hero a distinct position. For the final pick, the
+assistant recommends heroes with a historically supported assignment when one is available.
+The win forecast uses a patch-conditioned model of hero strength, ally synergy, and counters,
+with a 1.5× prior from up to the 500 most recent same-patch pubs and a sparse correction
+learned from pro outcomes.
+Pre-match ratings adjust the estimate when both rosters are usable. The model gives a
+hero-only estimate when player history is unavailable.
+
+```bash
+python scripts/fetch_experiment_positions.py --output data/pro_positions.jsonl
+python scripts/train_role_drafter.py --device cuda
+python scripts/interactive_draft.py
+```
+
+Training reads saved pro drafts and eligible same-patch pubs and writes `models/role_drafter.pt`.
+It uses a pro-only fit when the pub pool is empty. The optional `data/forecast_patch_audit.json`
+applies corrections to historical cached labels when fitting the default model. Use
+`--device cpu` for CPU training or `--before-match-id` to fit a chronological cutoff.
+The interactive tool uses the latest patch in the patch catalog and falls back to the most
+recent fitted patch when necessary. Pass `--rank-by-value` to rerank the top policy picks
+using the hero-only ally/counter value. Supply five comma-separated account IDs per side
+with `--radiant_players` and `--dire_players` to see the roster-aware forecast in
+`scripts/interactive_draft.py` or `scripts/evaluate_draft.py`. For historical evaluation,
+fit an earlier checkpoint with `--before-match-id` and pass `--match-id` to the evaluator.
+Run `python scripts/train_role_drafter.py --refresh-forecast --device cuda` to refit the win
+heads in an existing checkpoint while keeping its draft policy. Set `--output` to refresh
+another checkpoint.
+
+Use `--pub-before-match-id` to freeze the pub pool before a tournament while training on
+later pro drafts. The trainer always respects the earlier of the pub and pro cutoffs.
+
+New pro and pub match batches save STRATZ positions alongside the match tensors when STRATZ
+provides them. The role-aware trainer also reads the JSONL caches for older batches and teams
+without a complete assignment in the batch. To backfill those caches, run:
+
+```bash
+python scripts/fetch_experiment_positions.py --source pro --output data/pro_positions.jsonl
+python scripts/fetch_experiment_positions.py --source pub --output data/pub_positions.jsonl
+```
+
+The fetcher checks both teams against the recorded hero lineups and reports how many matches
+have all five distinct positions per team. Use `--audit` to check coverage locally,
+`--retry-incomplete` to fetch incomplete records again, and `--require-complete` to fail a
+coverage check if any match lacks a complete assignment.
+
+The pub lineup-completion challenger can be trained and loaded separately.
+
+```bash
+python scripts/evaluate_pub_transfer.py --export-candidate --output models/role_drafter_pub_aux.pt
+python scripts/interactive_draft.py --checkpoint_path models/role_drafter_pub_aux.pt
+```
+
+The graph, Transformer, and MCTS workflow below is available via `--legacy-mcts` or an
+explicit `--checkpoint_dir` pointing to a legacy checkpoint.
 
 ## Table of Contents
 
@@ -44,6 +106,8 @@ Obtain a STRATZ API key from [https://www.stratz.com/account/api](https://www.st
 ## MCTS Library Installation
 
 This project uses the `pymcts` C++ library (via pybind11) for high-performance Monte Carlo Tree Search. The library must be installed from source before running the interactive draft tool.
+
+Rebuild `pymcts` from the updated source to get fractional time limits and candidate pruning.
 
 ### Install from source
 
@@ -105,6 +169,8 @@ python scripts/01c_build_comfort.py
 ---
 
 ## Stage 2: Hero Embeddings
+
+Embedding and Transformer training share a match-level holdout. Validation uses the most recent drafts from the latest patch, and later pub matches are excluded from training. Regenerate existing embeddings and retrain checkpoints before comparing validation scores under this split.
 
 Trains Skip-Gram + DGI unsupervised hero embeddings. By default, high-MMR pub games (`games_batch_*.pt`) are included alongside pro drafts (`--include_pubs`), ensuring dense co-occurrence data for all 124+ heroes.
 
@@ -201,6 +267,9 @@ python scripts/04_train_transformer.py \
     --lr_head 3e-4 \
     --wilson_threshold 0.52
 ```
+
+> **Architecture Note & Future Reminder:**
+> If the model fails to learn coherent 5-hero compositions and ends up suggesting all heroes according to win rate alone, an **auxiliary loss on role distribution** should be added to the policy head in the future. This will enforce explicit functional role coverage (e.g., pos 1–5 or core/support balance) rather than allowing unbounded candidate gating to dominate or flatten the policy logits.
 
 ---
 

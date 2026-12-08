@@ -62,6 +62,7 @@ def test_dataset_builder(tmp_path):
     assert batch1["x"].shape == (2, 24, 3)
     assert batch1["y"].shape == (2,)
     assert batch1["y"].tolist() == [1.0, 0.0]
+    torch.testing.assert_close(batch1["positions"], torch.full((2, 2, 5), -1))
     
     batch2 = torch.load(file2)
     assert batch2["match_ids"] == ["103"]

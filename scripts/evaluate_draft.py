@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate draft win probability using the trained Hierarchical Transformer model.
+"""Evaluate draft win probability from a role-aware or legacy checkpoint.
 
 Receives 10 player IDs (5 Radiant + 5 Dire) and 10 hero picks (5 Radiant + 5 Dire),
 loads the model and comfort matrices (copying the exact setup from interactive_draft.py),
@@ -32,7 +32,11 @@ from rich.table import Table
 from dota2drafter.config import load_config
 from dota2drafter.models.match_network import MatchNetwork
 from dota2drafter.processor.hero_indexer import HeroIndexer
-from dota2drafter.search.state import DRAFT_SCHEDULE
+from dota2drafter.models.checkpoint import attention_heads, model_weights, value_temperature
+from dota2drafter.models.role_drafter import CHECKPOINT_FORMAT, DEFAULT_CHECKPOINT, RoleAwareDrafter
+from dota2drafter.models.roster_forecast import roster_tensor
+from dota2drafter.processor.draft_schedule import DRAFT_SCHEDULE
+from dota2drafter.processor.patch_catalog import LATEST_PATCH_ID
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -40,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 def parse_args(config=None, args: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Evaluate draft win probability using the trained Hierarchical Transformer.",
+        description="Evaluate draft win probability.",
     )
     parser.add_argument(
         "--config",
@@ -57,14 +61,14 @@ def parse_args(config=None, args: list[str] | None = None) -> argparse.Namespace
     parser.add_argument(
         "--checkpoint_dir",
         type=str,
-        default="./checkpoints",
-        help="Directory for model checkpoints (default: ./checkpoints)",
+        default=None,
+        help="Use best_model.pt from this legacy checkpoint directory",
     )
     parser.add_argument(
         "--checkpoint_path",
         type=str,
         default=None,
-        help="Explicit path to best_model.pt (default: <checkpoint_dir>/best_model.pt)",
+        help="Explicit checkpoint path (default: models/role_drafter.pt)",
     )
     parser.add_argument(
         "--rgcn_path",
@@ -117,9 +121,11 @@ def parse_args(config=None, args: list[str] | None = None) -> argparse.Namespace
     parser.add_argument(
         "--patch_id",
         type=int,
-        default=22,
-        help="Patch index for FiLM conditioning (default: 22)",
+        default=LATEST_PATCH_ID,
+        help="Patch index for FiLM conditioning (default: most recent patch in the catalog)",
     )
+    parser.add_argument("--match-id", type=int,
+                        help="Reject roster snapshots that include this historical match")
     parser.add_argument(
         "--device",
         type=str,
@@ -128,7 +134,7 @@ def parse_args(config=None, args: list[str] | None = None) -> argparse.Namespace
     )
 
     d_model_default = config.model.d_model if config else 64
-    nhead_default = config.model.nhead if config else 4
+    nhead_default = config.model.nhead if config else None
     num_layers_default = config.model.num_layers_transformer if config else 2
     dim_feedforward_default = config.model.dim_feedforward if config else 128
     dropout_default = config.model.dropout if config else 0.1
@@ -229,12 +235,12 @@ def load_h_gnn(
     device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     """Load RGCN embeddings, dynamically extracting them if a state_dict is provided."""
-    h_gnn_loaded = torch.load(rgcn_path, weights_only=True)
+    h_gnn_loaded = torch.load(rgcn_path, weights_only=True, map_location=device)
     if isinstance(h_gnn_loaded, dict) and any(k.startswith("rgcn_layers.") for k in h_gnn_loaded):
         from dota2drafter.embeddings.data_extractor import DataExtractor
         from dota2drafter.embeddings.rgcn import HeroRGCN
 
-        frozen_weights = torch.load(frozen_embeddings_path, weights_only=True)
+        frozen_weights = torch.load(frozen_embeddings_path, weights_only=True, map_location=device)
         rgcn_model = HeroRGCN.load(
             path=rgcn_path,
             frozen_embeddings=frozen_weights,
@@ -242,7 +248,7 @@ def load_h_gnn(
         )
 
         extractor = DataExtractor(num_heroes=max_hero_idx)
-        batches = extractor.load_batches(data_dir)
+        batches = extractor.load_batches(data_dir, training_only=True)
         hero_graph = extractor.build_pruned_hero_graph(
             batches,
             wilson_threshold=wilson_threshold,
@@ -351,13 +357,15 @@ def evaluate_draft(
     radiant_players: list[int] | None = None,
     dire_players: list[int] | None = None,
     data_dir: str = "data",
-    checkpoint_path: str = "checkpoints/best_model.pt",
+    checkpoint_path: str = str(DEFAULT_CHECKPOINT),
     rgcn_path: str = "models/rgcn.pt",
     frozen_embeddings_path: str = "models/skip_gram_dgi.pt",
     comfort_path: str = "data/player_comfort.pt",
     hero_mapping_path: str = "hero_mapping.json",
-    patch_id: int = 22,
+    patch_id: int = LATEST_PATCH_ID,
     device: str | None = None,
+    nhead: int | None = None,
+    match_id: int | None = None,
 ) -> tuple[float, float]:
     """Evaluate win probability for a complete 5v5 draft.
 
@@ -376,6 +384,20 @@ def evaluate_draft(
 
     if len(r_resolved) != 5 or len(d_resolved) != 5:
         raise ValueError("Exactly 5 Radiant heroes and 5 Dire heroes are required.")
+    if len({index for index, _ in r_resolved + d_resolved}) != 10:
+        raise ValueError("Each hero can appear only once in the draft")
+
+    ckpt_file = Path(checkpoint_path)
+    if not ckpt_file.exists():
+        raise FileNotFoundError(f"Checkpoint not found at: {ckpt_file}")
+    checkpoint = torch.load(ckpt_file, weights_only=True, map_location=dev)
+    if checkpoint.get("format") == CHECKPOINT_FORMAT:
+        model = RoleAwareDrafter.from_checkpoint(checkpoint, sorted(hero_indexer.get_mapping()), dev)
+        teams = torch.tensor([[i for i, _ in r_resolved], [i for i, _ in d_resolved]], device=dev)
+        with torch.no_grad():
+            rosters = roster_tensor(radiant_players, dire_players, dev)
+            probability = model.forecast(teams.unsqueeze(0), rosters, match_id=match_id).item()
+        return probability, 1 - probability
 
     # Players
     r_players = list(radiant_players or [0] * 5)
@@ -394,20 +416,7 @@ def evaluate_draft(
     else:
         player_input_dim = hero_indexer.get_contiguous_count() * 2
 
-    comfort_tensor = build_comfort_tensor(comfort_map, all_players, player_input_dim, dev)
-
-    # Load checkpoint
-    ckpt_file = Path(checkpoint_path)
-    if not ckpt_file.exists():
-        raise FileNotFoundError(f"Checkpoint not found at: {ckpt_file}")
-
-    checkpoint = torch.load(ckpt_file, weights_only=True, map_location=dev)
-    if isinstance(checkpoint, dict) and "model_state" in checkpoint:
-        state_dict = checkpoint["model_state"]
-    elif isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
-        state_dict = checkpoint["model_state_dict"]
-    else:
-        state_dict = checkpoint
+    state_dict = model_weights(checkpoint)
 
     if (
         "match_network.joint_embedding.project.weight" in state_dict
@@ -454,6 +463,7 @@ def evaluate_draft(
 
     if "player_network.mlp.0.weight" in state_dict:
         player_input_dim = state_dict["player_network.mlp.0.weight"].shape[1]
+    comfort_tensor = build_comfort_tensor(comfort_map, all_players, player_input_dim, dev)
 
     dim_ff = 128
     if "match_network.transformer_decoder.layers.0.linear1.weight" in state_dict:
@@ -465,17 +475,21 @@ def evaluate_draft(
     ]
     if layer_keys:
         num_layers = max([int(k.split(".")[3]) for k in layer_keys]) + 1
+    patch_weights = state_dict.get("match_network.joint_embedding.w_patch.weight")
 
     model = MatchNetwork(
         d_model=d_model,
+        nhead=attention_heads(checkpoint, nhead),
         num_heroes=num_heroes,
         player_input_dim=player_input_dim,
         dim_feedforward=dim_ff,
         num_layers=num_layers,
         h_gnn=h_gnn,
+        num_patches=patch_weights.shape[0] if patch_weights is not None else 30,
     ).to(dev)
 
     model.load_state_dict(state_dict)
+    model.match_network.temperature = value_temperature(checkpoint)
     model.eval()
 
     # Wrap model with patch conditioning
@@ -526,7 +540,8 @@ def main(args_list: list[str] | None = None) -> None:
     checkpoint_file = (
         Path(args.checkpoint_path)
         if args.checkpoint_path
-        else Path(args.checkpoint_dir) / "best_model.pt"
+        else Path(args.checkpoint_dir) / "best_model.pt" if args.checkpoint_dir
+        else DEFAULT_CHECKPOINT
     )
 
     # Collect inputs (from args or prompt interactively)
@@ -570,6 +585,8 @@ def main(args_list: list[str] | None = None) -> None:
         hero_mapping_path=args.hero_mapping,
         patch_id=args.patch_id,
         device=args.device,
+        nhead=args.nhead,
+        match_id=args.match_id,
     )
 
     # Render summary table

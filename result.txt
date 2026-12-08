@@ -1,0 +1,67 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.11, pytest-9.0.3, pluggy-1.6.0
+rootdir: /mnt/d/Coding/dota2-drafter
+configfile: pyproject.toml
+plugins: cov-7.1.0, timeout-2.4.0, anyio-4.12.1, asyncio-1.4.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collected 4 items
+
+tests/test_slot_confusion.py 
+--- Slot Vector Confusion Diagnostics ---
+Slot Occupancies (alpha) after picking Slark (Pos 1) at Step 7:
+[0.    0.    0.235 0.    0.519]
+Slot Occupancies (alpha) after picking CM (Pos 5) at Step 7:
+[0.    0.632 0.    0.    0.   ]
+Slot Occupancies (alpha) after picking DW (Pos 4) at Step 7:
+[0.584 0.117 0.    0.    0.   ]
+Slot Occupancies (alpha) after picking Invoker (Pos 2) at Step 7:
+[0.    0.054 0.    0.611 0.   ]
+Slot Occupancies (alpha) after picking Centaur (Pos 3) at Step 7:
+[0.    0.    0.559 0.166 0.   ]
+.
+tests/test_embedding_proximity_and_inhibition.py 
+--- Un-scaled Raw Role Head Logits (High Precision) ---
+TA Raw Logits: ['-0.584811', '0.077469', '-0.725501', '0.597446', '-0.167856']
+Lina Raw Logits:    ['-0.755427', '-0.184384', '-0.480506', '0.013019', '0.026854']
+CM Raw Logits:      ['-0.186305', '-1.360707', '1.029441', '-0.506798', '-0.875700']
+SF Raw Logits:      ['-0.503926', '-0.190729', '-0.502444', '0.082876', '-0.031347']
+Slark Raw Logits:   ['-0.264522', '-0.513022', '-0.629588', '0.184786', '-0.262621']
+
+--- Scaled Softmax Probs (tau = 0.20) ---
+TA Role Probs: [0.002 0.068 0.001 0.909 0.02 ]
+Lina Role Probs:    [0.008 0.146 0.033 0.392 0.42 ]
+CM Role Probs:      [0.002 0.    0.997 0.    0.   ]
+SF Role Probs:      [0.028 0.132 0.028 0.519 0.293]
+Slark Role Probs:   [0.084 0.024 0.014 0.794 0.085]
+
+--- Subtractive Penalty Diagnostics ---
+Subtractive Penalty for TA:   1.289
+Subtractive Penalty for Lina: 0.758
+Subtractive Penalty for CM:   0.000
+.
+--- Un-scaled Raw Role Head Logits (High Precision) ---
+Invoker Raw Logits: ['-0.275112', '-0.588429', '-0.225803', '-0.228820', '0.541631']
+Puck Raw Logits:    ['-0.443115', '0.024900', '-0.968625', '0.028687', '0.271226']
+CM Raw Logits:      ['-0.186305', '-1.360707', '1.029441', '-0.506798', '-0.875700']
+
+--- Scaled Softmax Probs (tau = 0.20) ---
+Invoker Role Probs: [0.016 0.003 0.02  0.02  0.941]
+Puck Role Probs:    [0.017 0.18  0.001 0.184 0.618]
+CM Role Probs:      [0.002 0.    0.997 0.    0.   ]
+
+--- Invoker + Puck Role Repulsion Diagnostics ---
+Base logit for Puck (Mid):           -1.054
+Base logit for CM (Support):        -1.854
+Subtractive Penalty for Puck (Mid):   0.629
+Subtractive Penalty for CM (Support): 0.000
+
+Direct Role Collision for Puck (Mid):   0.629
+Direct Role Collision for CM (Support): 0.000
+.
+tests/test_additive_leakage.py --- Additive Leakage Diagnostics ---
+Decoder (h_t) Logit for TA:   2.070
+Decoder (h_t) Logit for Lina: 0.036
+Decoder (h_t) Logit for CM:   -4.666
+.
+
+============================== 4 passed in 2.84s ===============================

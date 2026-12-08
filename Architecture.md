@@ -95,3 +95,13 @@ Early in the draft, the branching factor is immense. To optimize search depth:
 
 ### 4.4. Chunked Leaf Evaluation
 To evaluate leaf nodes across massive parallel MCTS searches, the batched tensor sequences are chunked (e.g., `4096` sequences per pass). This keeps GPU utilization at exactly 100% without triggering VRAM saturation or memory-bound latency spikes.
+
+# TODO
+
+Component	Comparison on held-out matches
+Skip-Gram	Compare frozen Skip-Gram vectors with fixed random vectors and a hero co-occurrence baseline. Measure held-out teammate retrieval and win-prediction log loss with the same small prediction model.
+DGI	Compare Skip-Gram alone, Skip-Gram plus DGI, and DGI trained with shuffled graph connections. Keep the evaluation model and training budget fixed.
+RGCN	Compare DGI alone with DGI plus RGCN. Remove synergy, counter, and ban edges one relation at a time to see which relations improve held-out predictions.
+Value head	Compare the additive picks baseline with the Set Transformer at the same draft prefixes. Test bans, patch conditioning, pub pretraining, and calibration separately. Fit the calibration temperature on a separate split from the one used to report scores.
+Policy head	Compare with a legal-hero popularity baseline by patch and draft phase. Test sequence modeling, advantage weighting, role gating, and player comfort one at a time. Use next-action log loss and top-five accuracy over all held-out decisions.
+MCTS	Compare greedy policy, one-ply value ranking, and tree search under the same time budget. Measure draft quality with an independent evaluator so the search is evaluated separately from the critic it optimizes.

@@ -24,6 +24,7 @@ from rich.console import Console
 from dota2drafter.config import load_config
 from dota2drafter.dataset.builder import DatasetBuilder
 from dota2drafter.discovery.league_manifest import approved_entries, load_manifest, manifest_path
+from dota2drafter.processor.patch_catalog import LATEST_PATCH_ID
 from dota2drafter.processor.tensor_transformer import ProcessedMatch
 from dota2drafter.state import StateDatabase
 
@@ -39,7 +40,7 @@ def _load_samples(batch_path: Path) -> list[ProcessedMatch]:
     patch_ids = batch.get("patch_ids")
     
     for i, match_id in enumerate(batch["match_ids"]):
-        p_id = int(patch_ids[i].item()) if patch_ids is not None else 22  # Default to latest 7.41f
+        p_id = int(patch_ids[i].item()) if patch_ids is not None else LATEST_PATCH_ID
         samples.append(
             ProcessedMatch(
                 x_tensor=batch["x"][i],

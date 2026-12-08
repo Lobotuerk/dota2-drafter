@@ -156,6 +156,37 @@ async def test_fetch_matches_by_league_includes_date_filtering():
 
 
 @pytest.mark.asyncio
+async def test_fetch_matches_by_league_paginates(monkeypatch):
+    client = StratzClient(StratzConfig(api_key="test-key"))
+    graphql = AsyncMock(side_effect=[
+        {"data": {"league": {"matches": [{"id": i} for i in range(100)]}}},
+        {"data": {"league": {"matches": [{"id": i} for i in range(100, 103)]}}},
+    ])
+    monkeypatch.setattr(client, "_graphql", graphql)
+
+    matches = await client.fetch_matches_by_league("123", "2026-06-04", limit=103)
+
+    assert [match["id"] for match in matches] == list(range(103))
+    assert [call.args[1]["request"]["skip"] for call in graphql.await_args_list] == [0, 100]
+
+
+@pytest.mark.asyncio
+async def test_fetch_match_details_preserves_positions_and_pick_order(monkeypatch):
+    client = StratzClient(StratzConfig(api_key="test-key"))
+    graphql = AsyncMock(return_value={"data": {"match": {
+        "id": 123, "players": [{"heroId": 2, "isRadiant": True, "position": "POSITION_3"}],
+        "pickBans": [{"order": 2, "isPick": True}, {"order": 1, "isPick": False}],
+    }}})
+    monkeypatch.setattr(client, "_graphql", graphql)
+
+    result = await client.fetch_match_details("123")
+
+    assert "position" in graphql.await_args.args[0]
+    assert result["players"][0]["position"] == "POSITION_3"
+    assert [action["order"] for action in result["draft"]["picksBans"]] == [1, 2]
+
+
+@pytest.mark.asyncio
 async def test_fetch_leagues_filters_by_cutoff_date():
     """Verify that fetch_leagues filters leagues by cutoff_date."""
     config = StratzConfig(api_key="test-key")

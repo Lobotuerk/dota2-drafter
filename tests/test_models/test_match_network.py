@@ -309,16 +309,16 @@ def test_hierarchical_transformer_tgt_key_padding_mask():
     assert pad_mask.shape == (batch_size, 24)
     assert pad_mask.dtype == torch.bool
 
-    # Sample 0 should have steps 12..23 masked (True) and 0..11 unmasked (False)
-    assert not torch.any(pad_mask[0, :12])
-    assert torch.all(pad_mask[0, 12:])
+    # The next query can attend to the last observed hero at shifted index 12.
+    assert not torch.any(pad_mask[0, :13])
+    assert torch.all(pad_mask[0, 13:])
 
     # Sample 1 (non-truncated) should have all steps unmasked (False)
     assert not torch.any(pad_mask[1, :])
 
 
 def test_hierarchical_transformer_step0_unmasking():
-    """Test that step 0 is correctly masked/unmasked based on hero index sentinel."""
+    """Keep the start token and shifted observed heroes visible to the decoder."""
     d_model = 64
     nhead = 4
     num_layers = 2
@@ -361,20 +361,21 @@ def test_hierarchical_transformer_step0_unmasking():
 
     player_pref_vectors = torch.randn(1, 10, d_model)
 
-    # Test Case A: Empty draft - step 0 should be masked (True)
+    # An empty draft can still attend to the start token.
     mock_decoder_a = MockDecoder()
     model.transformer_decoder = mock_decoder_a
     _ = model(x_draft_empty, player_pref_vectors)
     pad_mask_a = mock_decoder_a.call_kwargs["tgt_key_padding_mask"]
-    assert torch.all(pad_mask_a), "Empty draft: all steps should be masked"
+    assert not pad_mask_a[0, 0]
+    assert torch.all(pad_mask_a[0, 1:])
 
-    # Test Case B: Step 0 valid - step 0 should be unmasked (False), rest masked (True)
+    # The first observed hero is shifted into the second position.
     mock_decoder_b = MockDecoder()
     model.transformer_decoder = mock_decoder_b
     _ = model(x_draft_step0, player_pref_vectors)
     pad_mask_b = mock_decoder_b.call_kwargs["tgt_key_padding_mask"]
-    assert not pad_mask_b[0, 0], "Step 0 with valid hero should be unmasked"
-    assert torch.all(pad_mask_b[0, 1:]), "Steps 1..23 should be masked"
+    assert not torch.any(pad_mask_b[0, :2])
+    assert torch.all(pad_mask_b[0, 2:])
 
 
 def test_subtractive_inhibition_empty_picks():
@@ -664,3 +665,53 @@ def test_set_transformer_head_value_mlp_dim():
     # Verify value_mlp input dimension is 4*d_model
     assert head.value_mlp[0].in_features == 4 * d_model
 
+
+def test_set_transformer_head_anti_symmetry():
+    """Verify strict zero-sum anti-symmetry: V(Team_A, Team_B) == -V(Team_B, Team_A)."""
+    d_model = 64
+    head = SetTransformerHead(d_model=d_model, dim_feedforward=128, dropout=0.0)
+    head.eval()
+
+    hero_embeds = torch.randn(1, 24, d_model)
+
+    # Draft 1: Radiant has heroes 1..5, Dire has heroes 6..10
+    # Radiant bans 11..13, Dire bans 14..16
+    x_draft = torch.zeros(1, 24, 4)
+    # Radiant picks
+    for i in range(5):
+        x_draft[0, i, 0] = 1.0
+        x_draft[0, i, 1] = 0.0  # Radiant
+        x_draft[0, i, 2] = float(i + 1)
+        x_draft[0, i, 3] = float(i)
+    # Dire picks
+    for i in range(5):
+        x_draft[0, 5 + i, 0] = 1.0
+        x_draft[0, 5 + i, 1] = 1.0  # Dire
+        x_draft[0, 5 + i, 2] = float(6 + i)
+        x_draft[0, 5 + i, 3] = float(5 + i)
+    # Radiant bans
+    for i in range(3):
+        x_draft[0, 10 + i, 0] = 0.0
+        x_draft[0, 10 + i, 1] = 0.0  # Radiant
+        x_draft[0, 10 + i, 2] = float(11 + i)
+        x_draft[0, 10 + i, 3] = float(10 + i)
+    # Dire bans
+    for i in range(3):
+        x_draft[0, 13 + i, 0] = 0.0
+        x_draft[0, 13 + i, 1] = 1.0  # Dire
+        x_draft[0, 13 + i, 2] = float(14 + i)
+        x_draft[0, 13 + i, 3] = float(13 + i)
+    # Remaining unmade
+    x_draft[0, 16:, 2] = -1.0
+
+    # Draft 2: Exactly swap teams (Team 0 <-> Team 1)
+    x_draft_swapped = x_draft.clone()
+    is_valid = x_draft[0, :, 2] >= 0.0
+    x_draft_swapped[0, is_valid, 1] = 1.0 - x_draft[0, is_valid, 1]
+
+    with torch.no_grad():
+        v_orig = head(hero_embeds, x_draft)
+        v_swapped = head(hero_embeds, x_draft_swapped)
+
+    # In zero-sum games, swapping perspectives must negate the logit exactly
+    assert torch.allclose(v_orig, -v_swapped, atol=1e-5), f"Expected {v_orig} == {-v_swapped}"

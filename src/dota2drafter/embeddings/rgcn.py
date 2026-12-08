@@ -160,22 +160,21 @@ class HeroRGCN(nn.Module):
             Updated embedding matrix H_GNN, shape (num_nodes, d_model).
         """
         # Get frozen node features
-        h = self.embedding.weight  # (num_nodes, d_model)
+        h_dgi = self.embedding.weight  # (num_nodes, d_model)
+        h = h_dgi
 
         for i, rgcn_layer in enumerate(self.rgcn_layers):
-            h_in = h
             h_out = rgcn_layer(h, edge_index, edge_type, edge_weight=edge_weight)
 
-            # If input and output dimensions match, we can do a residual skip connection
-            if h_in.shape == h_out.shape:
-                h = h_out + h_in
+            # GCNII-style initial residual connection from DGI embeddings
+            if h_out.shape == h_dgi.shape:
+                h = h_out + h_dgi
             else:
                 h = h_out
 
             # Apply activation
             if i < len(self.rgcn_layers) - 1:
                 h = self.activation(h)
-
 
         return h
 
@@ -238,7 +237,7 @@ class HeroRGCN(nn.Module):
         except AttributeError:
             pass
 
-        state = torch.load(path, weights_only=True)
+        state = torch.load(path, weights_only=True, map_location="cpu")
         
         # Determine num_layers from state keys (e.g. rgcn_layers.5.bias -> index 5 -> 6 layers)
         layer_indices = {int(k.split(".")[1]) for k in state.keys() if k.startswith("rgcn_layers.")}

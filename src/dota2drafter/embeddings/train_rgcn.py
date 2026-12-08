@@ -169,6 +169,7 @@ def train_rgcn(
         data_dir,
         include_pubs=include_pubs,
         pub_data_dir=pub_data_dir,
+        training_only=True,
     )
 
     max_hero_idx = 0
@@ -219,7 +220,7 @@ def train_rgcn(
 
     # Step 3: Load frozen DGI embeddings
     logger.info("Step 3: Loading frozen embeddings from %s", frozen_embeddings_path)
-    frozen_weights = torch.load(frozen_embeddings_path, weights_only=True)
+    frozen_weights = torch.load(frozen_embeddings_path, weights_only=True, map_location=device)
 
     if not isinstance(frozen_weights, torch.Tensor):
         raise ValueError(f"Expected a tensor of embeddings, got {type(frozen_weights)}")
@@ -377,7 +378,7 @@ def load_rgcn_embeddings(
     Returns:
         Loaded HeroRGCN model in eval mode.
     """
-    frozen_weights = torch.load(frozen_embeddings_path, weights_only=True)
+    frozen_weights = torch.load(frozen_embeddings_path, weights_only=True, map_location="cpu")
     if not isinstance(frozen_weights, torch.Tensor):
         raise ValueError(f"Expected a tensor of embeddings, got {type(frozen_weights)}")
 

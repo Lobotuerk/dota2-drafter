@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0c1015">
+  <title>Draft Room · Dota 2</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <header class="header"><div class="header-inner">
+    <a class="brand" href="/"><span class="emblem" aria-hidden="true"><i></i><i></i><i></i></span>Draft Room</a>
+    <div class="header-meta"><span>Captains Mode</span><span class="patch" id="patch">Dota 2</span></div>
+  </div></header>
+
+  <main>
+    <div class="page-title">
+      <h1>Draft assistant</h1>
+      <div class="controls">
+        <label class="first-pick"><span>First pick</span><select id="first-pick"><option value="0">Radiant</option><option value="1">Dire</option></select></label>
+        <button id="undo" class="button" disabled>Undo</button>
+        <button id="reset" class="button" disabled>Reset draft</button>
+      </div>
+    </div>
+
+    <section class="match" aria-labelledby="forecast-heading">
+      <div class="forecast-title">
+        <h2 id="forecast-heading">Win probability</h2>
+        <span id="forecast-type">Draft forecast</span>
+      </div>
+      <div class="scoreline">
+        <div class="score radiant"><span class="team-dot"></span><span>Radiant</span><strong id="radiant-value">—</strong></div>
+        <div class="score dire"><strong id="dire-value">—</strong><span>Dire</span><span class="team-dot"></span></div>
+      </div>
+      <div class="probability-track" id="probability-track" role="img" aria-label="Win probabilities pending"><div id="radiant-bar"></div></div>
+      <div class="teams" id="teams"></div>
+      <details class="rosters">
+        <summary>Player rosters <span>Optional</span></summary>
+        <form id="roster-form" class="roster-form">
+          <label>Radiant account IDs<input id="radiant-ids" type="text" placeholder="Comma-separated IDs" autocomplete="off"></label>
+          <label>Dire account IDs<input id="dire-ids" type="text" placeholder="Comma-separated IDs" autocomplete="off"></label>
+          <button class="button" type="submit">Apply</button>
+          <div id="roster-error" class="form-error" role="alert"></div>
+        </form>
+      </details>
+    </section>
+
+    <section class="draft" aria-labelledby="turn-heading">
+      <div class="turnbar">
+        <div class="turn-copy"><span id="turn-indicator" class="turn-icon" aria-hidden="true"></span><h2 id="turn-heading">Loading draft</h2></div>
+        <div id="turn-label" class="turn-label"></div>
+      </div>
+      <div id="timeline" class="timeline" aria-label="Draft progress"></div>
+      <div class="workspace">
+        <section class="panel pool" aria-labelledby="pool-heading">
+          <div class="panel-heading">
+            <div><h3 id="pool-heading">Hero pool</h3><p id="hero-count"></p></div>
+            <label class="search"><span class="magnifier" aria-hidden="true"></span><input id="hero-search" type="search" autocomplete="off" placeholder="Search heroes" aria-label="Search heroes" maxlength="70"></label>
+          </div>
+          <div class="hero-grid" id="hero-grid"></div>
+        </section>
+        <section class="panel recommendations" aria-labelledby="recommend-heading">
+          <div class="panel-heading recommend-heading">
+            <div><h3 id="recommend-heading">Recommendations</h3><p id="recommend-context"></p></div>
+          </div>
+          <div id="recommendations" class="recommend-list"></div>
+          <div class="search-footer">
+            <div id="search-status" class="search-status"></div>
+            <progress id="search-progress" aria-label="Draft analysis running" aria-describedby="search-status" hidden></progress>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,8 +1,37 @@
+from datetime import datetime, timezone
+
 import torch
+from runpy import run_path
 
 from dota2drafter.processor.draft_validator import DraftValidator
+from dota2drafter.processor.draft_schedule import get_draft_schedule
 from dota2drafter.processor.hero_indexer import HeroIndexer
 from dota2drafter.processor.tensor_transformer import TensorTransformer
+
+
+def test_ingestion_assigns_stratz_positions_in_pick_order():
+    indexer = HeroIndexer()
+    indexer.build_mapping([{"id": i, "playable": True} for i in range(1, 30)])
+    transformer = TensorTransformer(indexer, DraftValidator())
+    actions = [{"type": kind, "team": side, "hero": {"id": step + 1}}
+               for step, (kind, side) in enumerate(get_draft_schedule())]
+    positions = [4, 1, 3, 2, 0]
+    players = [{"heroId": action["hero"]["id"], "isRadiant": side == 0, "team": side + 1,
+                "position": f"POSITION_{position + 1}"}
+               for side in (0, 1)
+               for action, position in zip([a for a in actions if a["type"] == "pick" and a["team"] == side],
+                                           positions, strict=True)]
+    pro = transformer.transform_stratz({"id": "1", "radiantWin": True,
+                                        "draft": {"picksBans": actions}, "players": players[::-1]})
+    torch.testing.assert_close(pro.positions, torch.tensor([positions, positions]))
+
+    process_pub_match = run_path("scripts/01f_gather_high_pubs.py")["process_pub_match"]
+    pub = process_pub_match({"id": "2", "didRadiantWin": True, "players": players[::-1]}, indexer)
+    torch.testing.assert_close(pub.positions, torch.tensor([positions[::-1], positions[::-1]]))
+
+    players[0]["position"] = None
+    incomplete = transformer.stratz_positions(pro.x_tensor, players)
+    torch.testing.assert_close(incomplete, torch.tensor([[-1] * 5, positions]))
 
 
 def test_tensor_transformer_stratz():
@@ -41,6 +70,8 @@ def test_tensor_transformer_stratz():
     # y shape should be (1,)
     assert processed.y_tensor.shape == (1,)
     assert processed.y_tensor.item() == 1.0
+
+    assert transformer.transform({**match_data, "radiantWin": None}, source="stratz") is None
 
     # Check values at first step (is_pick=1.0, team=0.0, hero_id mapped correctly, step_index=0)
     assert processed.x_tensor[0].tolist() == [1.0, 0.0, float(indexer.map_hero_id(1)), 0.0]
@@ -218,6 +249,11 @@ def test_get_patch_id():
     assert get_patch_id(1789430400 + 3600) == 22 # 1 hour after 7.41f starts
     assert get_patch_id(1785369600 + 86400) == 21 # 1 day after 7.41e starts
 
-    # Check that None/empty timestamp returns the absolute latest patch ID (22)
-    assert get_patch_id(None) == 22
+    release = int(datetime(2026, 11, 18, tzinfo=timezone.utc).timestamp())
+    follow_up = int(datetime(2026, 11, 24, tzinfo=timezone.utc).timestamp())
+    assert get_patch_id(release - 1) == 22
+    assert get_patch_id(release) == 23
+    assert get_patch_id(follow_up - 1) == 23
+    assert get_patch_id(follow_up) == 24
+    assert get_patch_id(None) == 24
 

@@ -160,3 +160,28 @@ def test_hero_rgcn_save_load_multi_layer(tmp_path: Path) -> None:
     loaded_out = loaded_model(graph.edge_index, graph.edge_type)
 
     assert torch.allclose(orig_out, loaded_out)
+
+
+def test_hero_rgcn_dgi_residual_skip_connection() -> None:
+    """Verify that HeroRGCN includes a direct residual skip connection from input DGI embeddings."""
+    d_model = 32
+    num_nodes = 8
+    frozen_embeddings = torch.randn(num_nodes, d_model)
+
+    model = HeroRGCN(
+        num_nodes=num_nodes,
+        d_model=d_model,
+        num_relations=3,
+        frozen_embeddings=frozen_embeddings,
+        num_layers=2,
+    )
+
+    # If all RGCN layers output 0 (e.g. weights zeroed), output must equal frozen_embeddings
+    for p in model.rgcn_layers.parameters():
+        p.data.zero_()
+
+    graph = _create_mock_graph(num_nodes=num_nodes, num_edges=10)
+    out = model(graph.edge_index, graph.edge_type)
+
+    # Output should exactly equal frozen_embeddings due to the DGI residual skip connection
+    assert torch.allclose(out, frozen_embeddings, atol=1e-6)

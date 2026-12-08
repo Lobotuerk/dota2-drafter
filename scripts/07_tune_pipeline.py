@@ -39,6 +39,7 @@ if torch.cuda.is_available():
     torch.backends.cuda.enable_mem_efficient_sdp(False)
     torch.backends.cuda.enable_math_sdp(True)
 
+from dota2drafter.dataset.holdout import batch_patch_ids, training_pub_rows, validation_holdout
 from dota2drafter.embeddings.pretrainer import train_embeddings
 from dota2drafter.embeddings.train_rgcn import train_rgcn
 from dota2drafter.models.match_network import MatchNetwork
@@ -185,6 +186,7 @@ def load_data(data_dir: str):
     """Load all match batches from the data directory."""
     x_drafts, y_labels, radiant_players, dire_players = [], [], [], []
     patch_ids_list = []
+    has_patches = False
     data_path = Path(data_dir)
 
     match_ids_list = []
@@ -196,6 +198,8 @@ def load_data(data_dir: str):
             continue
 
         match_ids = batch.get("match_ids")
+        patches = batch_patch_ids(batch)
+        has_patches |= "patch_ids" in batch
         for i in range(len(batch["x"])):
             x_drafts.append(batch["x"][i])
             y_labels.append(batch["y"][i])
@@ -205,22 +209,18 @@ def load_data(data_dir: str):
                 match_ids_list.append(str(match_ids[i]))
             else:
                 match_ids_list.append(f"{pt_file.stem}_{i}")
-            if "patch_ids" in batch:
-                patch_ids_list.append(
-                    batch["patch_ids"][i].item()
-                    if hasattr(batch["patch_ids"][i], "item")
-                    else batch["patch_ids"][i]
-                )
+            patch_ids_list.append(patches[i])
 
-    patch_ret = patch_ids_list if patch_ids_list else None
+    patch_ret = patch_ids_list if has_patches else None
     match_ret = match_ids_list if match_ids_list else None
     return x_drafts, y_labels, radiant_players, dire_players, patch_ret, match_ret
 
 
-def load_pub_data(data_dir: str):
+def load_pub_data(data_dir: str, *, cutoff: tuple[int, int | None] | None = None):
     """Load high-MMR pub match batches from the data directory (games_batch_*.pt)."""
     x_pubs, y_pubs = [], []
     patch_ids_list = []
+    has_patches = False
     data_path = Path(data_dir)
 
     pub_files = sorted(data_path.glob("games_batch_*.pt"))
@@ -235,17 +235,16 @@ def load_pub_data(data_dir: str):
             console.print(f"[bold yellow]Warning:[/bold yellow] Could not load {pt_file}: {e}, skipping.")
             continue
 
-        for i in range(len(batch["x"])):
-            x_pubs.append(batch["x"][i])
-            y_pubs.append(batch["y"][i])
-            if "patch_ids" in batch:
-                patch_ids_list.append(
-                    batch["patch_ids"][i].item()
-                    if hasattr(batch["patch_ids"][i], "item")
-                    else batch["patch_ids"][i]
-                )
+        rows = training_pub_rows(batch, cutoff)
+        if rows:
+            patches = batch_patch_ids(batch)
+            has_patches |= "patch_ids" in batch
+            for i in rows:
+                x_pubs.append(batch["x"][i])
+                y_pubs.append(batch["y"][i])
+                patch_ids_list.append(patches[i])
 
-    patch_ids = patch_ids_list if patch_ids_list else None
+    patch_ids = patch_ids_list if has_patches else None
     return x_pubs, y_pubs, patch_ids
 
 
@@ -276,12 +275,12 @@ def load_h_gnn(
     device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     """Load RGCN embeddings, dynamically extracting them if a state_dict is provided."""
-    h_gnn_loaded = torch.load(rgcn_path, weights_only=True)
+    h_gnn_loaded = torch.load(rgcn_path, weights_only=True, map_location=device)
     if isinstance(h_gnn_loaded, dict) and any(k.startswith("rgcn_layers.") for k in h_gnn_loaded):
         from dota2drafter.embeddings.rgcn import HeroRGCN
         from dota2drafter.embeddings.data_extractor import DataExtractor
 
-        frozen_weights = torch.load(frozen_embeddings_path, weights_only=True)
+        frozen_weights = torch.load(frozen_embeddings_path, weights_only=True, map_location=device)
 
         rgcn_model = HeroRGCN.load(
             path=rgcn_path,
@@ -294,6 +293,7 @@ def load_h_gnn(
             data_dir,
             include_pubs=include_pubs,
             pub_data_dir=pub_data_dir,
+            training_only=True,
         )
         hero_graph = extractor.build_pruned_hero_graph(
             batches,
@@ -649,7 +649,9 @@ def main() -> None:
     # --- Pre-load datasets ONCE to optimize memory/speed ---
     console.print("[bold blue]Pre-loading dataset batches into memory...[/bold blue]")
     x_drafts, y_labels, radiant_players, dire_players, patch_ids, match_ids = load_data(args.data_dir)
-    x_pubs, y_pubs, patch_ids_pubs = load_pub_data(args.pub_data_dir)
+    x_pubs, y_pubs, patch_ids_pubs = load_pub_data(
+        args.pub_data_dir, cutoff=validation_holdout(len(x_drafts), patch_ids, match_ids)[1],
+    )
 
     max_hero_idx = 127
     for draft in x_drafts:

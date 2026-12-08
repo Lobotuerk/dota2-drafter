@@ -47,14 +47,14 @@ model:
   nhead: 16 # Optuna best found (Trial 10)
   dim_feedforward: 512 # Optuna best found (Trial 10 - prevents overfitting)
   num_layers_rgcn: 3
-  num_layers_transformer: 19 # Optuna best found (Trial 10)
+  num_layers_transformer: 6 # Right-sized to 6 layers for stable optimization
   dropout: 0.21 # Optuna best found (Trial 10)
 
 # Training configuration defaults
 training:
   learning_rate: 1.5e-04 # Optuna best found (Trial 10)
   step_loss_gamma: 0.23
-  augment: 30 # Optuna best found (Trial 10)
+  augment: false # Optuna best found (Trial 10)
   batch_size: 256 # Optuna best found (Trial 10)
   skip_gram_lr: 0.186 # Optuna best found (Trial 10)
   dgi_lr: 0.0164 # Optuna best found (Trial 10)
@@ -66,7 +66,7 @@ training:
   aw_clip_min: 0.1
   aw_clip_max: 10.0
   stage: 1
-  draft_sample_weight: 9.87 # Optuna best found (Trial 10)
+  draft_sample_weight: 1.0 # Optuna best found (Trial 10)
   pub_data_dir: "./data"
   pub_patience: 5
   seed: 42

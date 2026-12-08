@@ -59,6 +59,7 @@ MATCH_DETAILS_QUERY = """
                 isRadiant
                 steamAccountId
                 heroId
+                position
             }
             pickBans {
                 isPick
@@ -102,6 +103,7 @@ PLAYER_MATCHES_QUERY = """
                     heroId
                     isRadiant
                     steamAccountId
+                    position
                 }
             }
         }
@@ -258,20 +260,25 @@ class StratzClient:
         """Fetch match IDs for a specific league with matches after cutoff_date."""
         league_id_int = int(league_id)
         cutoff_timestamp = int(datetime.fromisoformat(cutoff_date).timestamp())
-        request_params: dict[str, Any] = {
-            "take": min(limit, 100),
-            "skip": 0,
-            "isParsed": True,
-            "startDateTime": cutoff_timestamp,
-        }
-        data = await self._graphql(
-            MATCHES_BY_LEAGUE_QUERY,
-            {"leagueId": league_id_int, "request": request_params},
-        )
-        league_data = data.get("data", {}).get("league")
-        if not league_data:
-            return []
-        return league_data.get("matches", [])
+        matches: dict[str, dict[str, Any]] = {}
+        skip = 0
+        while len(matches) < limit:
+            take = min(limit - len(matches), 100)
+            request_params = {"take": take, "skip": skip, "isParsed": True,
+                              "startDateTime": cutoff_timestamp}
+            data = await self._graphql(
+                MATCHES_BY_LEAGUE_QUERY, {"leagueId": league_id_int, "request": request_params},
+            )
+            league_data = data.get("data", {}).get("league") or {}
+            page = league_data.get("matches") or []
+            before = len(matches)
+            for match in page:
+                if match.get("id") is not None:
+                    matches.setdefault(str(match["id"]), match)
+            if len(page) < take or len(matches) == before:
+                break
+            skip += len(page)
+        return list(matches.values())[:limit]
 
     async def fetch_match_details(self, match_id: str) -> dict[str, Any] | None:
         """Fetch detailed match data including draft picks/bans."""
@@ -283,7 +290,11 @@ class StratzClient:
             
         # Map back to legacy expected structure for compatibility
         mapped_picks_bans = []
-        for pb in match_data.get("pickBans", []) or []:
+        picks_bans = match_data.get("pickBans") or []
+        orders = [pb.get("order") for pb in picks_bans]
+        if all(isinstance(order, int) for order in orders) and len(set(orders)) == len(orders):
+            picks_bans = sorted(picks_bans, key=lambda pb: pb["order"])
+        for pb in picks_bans:
             mapped_picks_bans.append({
                 "type": "pick" if pb.get("isPick") else "ban",
                 "hero": {"id": pb.get("heroId")} if pb.get("heroId") is not None else None,
@@ -295,8 +306,10 @@ class StratzClient:
         for p in match_data.get("players", []) or []:
             mapped_players.append({
                 "team": 1 if p.get("isRadiant") else 2,
+                "isRadiant": p.get("isRadiant"),
                 "accountid": p.get("steamAccountId"),
-                "heroId": p.get("heroId")
+                "heroId": p.get("heroId"),
+                "position": p.get("position"),
             })
             
         mapped_match = {
@@ -371,7 +384,7 @@ class StratzClient:
                         if mid and mid not in seen_ids:
                             seen_ids.add(mid)
                             # Assign patch_id based on timestamp
-                            from dota2drafter.processor.tensor_transformer import get_patch_id
+                            from dota2drafter.processor.patch_catalog import get_patch_id
                             m["patch_id"] = get_patch_id(m.get("startDateTime"))
                             all_matches.append(m)
                             if len(all_matches) >= take:

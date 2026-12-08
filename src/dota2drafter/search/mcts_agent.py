@@ -26,13 +26,13 @@ class Recommendation:
     Attributes:
         move: The recommended draft action.
         visit_count: Number of MCTS visits for this action.
-        win_probability: Estimated win probability from rollouts.
+        win_probability: Estimated win probability, or None before the move is evaluated.
         prior_probability: Prior probability from the model.
     """
 
     move: DraftMove
     visit_count: int
-    win_probability: float
+    win_probability: float | None
     prior_probability: float
 
 
@@ -62,6 +62,7 @@ class Dota2DraftAgent:
         top_n: int = 5,
         hero_indexer: Any | None = None,
         max_candidates: int = 20,
+        first_pick_team: int = 1,
     ) -> None:
         """Initialize the draft agent.
 
@@ -95,6 +96,7 @@ class Dota2DraftAgent:
             active_team=active_team,
             hero_indexer=hero_indexer,
             max_candidates=max_candidates,
+            first_pick_team=first_pick_team,
         )
 
         # Wrap Python state with SerializedPythonState for C++ MCTS engine
@@ -103,7 +105,7 @@ class Dota2DraftAgent:
         self.agent = pymcts.MCTS_agent(
             wrapped_state,
             max_iter=int(max_iterations),
-            max_seconds=int(max_seconds),
+            max_seconds=float(max_seconds),
             exploration_constant=self.c_puct,
         )
         self.agent.batch_size = self.batch_size
@@ -115,44 +117,27 @@ class Dota2DraftAgent:
         """Run MCTS search and return recommendations.
 
         Executes the full MCTS search cycle via the C++ engine and
-        extracts the top-N recommended actions from the tree root's
-        children, sorted by visit count.
+        ranks the candidate actions at the tree root by visit count.
 
         Returns:
             List of Recommendation objects.
         """
         # Grow the tree from the current root (without advancing it!)
-        self.agent.tree.grow_tree(self.agent.max_iter, self.agent.max_seconds, c=self.c_puct)
+        tree = self.agent.tree
+        tree.batch_size = self.agent.batch_size
+        tree.num_search_threads = self.agent.num_search_threads
+        tree.grow_tree(self.agent.max_iter, self.agent.max_seconds, c=self.c_puct)
 
-        # Extract recommendations from the C++ tree
-        recommendations = self._extract_recommendations()
+        return self._extract_recommendations()
 
-        # Get priors for each recommendation
-        priors = self.state.get_action_probabilities()
-        prior_map = {move.hero_id: p for move, p in zip(self.state.actions_to_try(), priors)}
-
-        result: list[Recommendation] = []
-        for move, visit_count, win_prob in recommendations:
-            prior = prior_map.get(move.hero_id, 0.0)
-            result.append(
-                Recommendation(
-                    move=move,
-                    visit_count=visit_count,
-                    win_probability=win_prob,
-                    prior_probability=prior,
-                )
-            )
-
-        return result
-
-    def _extract_recommendations(self) -> list[tuple[DraftMove, int, float]]:
+    def _extract_recommendations(self) -> list[Recommendation]:
         """Extract recommendations from the C++ MCTS tree root.
 
         Reads the root node's children and extracts visit counts and
         scores to produce real MCTS recommendations.
 
         Returns:
-            List of (move, visit_count, avg_reward) tuples, sorted by visit count.
+            Recommendations ranked by visits, estimated win rate, and prior.
         """
         tree = self.agent.tree
         if tree is None:
@@ -166,8 +151,7 @@ class Dota2DraftAgent:
         if not children:
             return []
 
-        # Build list of (move, visit_count, avg_reward) from children
-        recs: list[tuple[DraftMove, int, float]] = []
+        recs: list[Recommendation] = []
         for child in children:
             cpp_move = child.get_move()
             if cpp_move is None:
@@ -178,12 +162,11 @@ class Dota2DraftAgent:
                 continue
 
             visit_count = child.visit_count
-            avg_reward = child.score / max(visit_count, 1)
+            avg_reward = child.score / visit_count if visit_count else None
+            recs.append(Recommendation(py_move, visit_count, avg_reward, child.prior_probability))
 
-            recs.append((py_move, visit_count, avg_reward))
-
-        # Sort by visit count descending, then by avg reward
-        recs.sort(key=lambda x: (x[1], x[2]), reverse=True)
+        recs.sort(key=lambda rec: (rec.visit_count, rec.win_probability or 0.0, rec.prior_probability),
+                  reverse=True)
 
         return recs
 
@@ -213,7 +196,7 @@ class Dota2DraftAgent:
                 break
 
             # Select child with highest visit count
-            best_child = max(children, key=lambda c: c.visit_count)
+            best_child = max(children, key=lambda c: (c.visit_count, c.prior_probability))
             cpp_move = best_child.get_move()
             if cpp_move is None:
                 break
@@ -236,15 +219,12 @@ class Dota2DraftAgent:
         Returns:
             The best DraftMove, or None if no valid moves exist.
         """
-        move = self.agent.genmove()
-        if move is None:
+        recommendations = self.search()
+        if not recommendations:
             return None
-
-        # Extract Python move from C++ move
-        py_move = self._extract_python_move(move)
-        if py_move is not None:
-            self.state = self.state.next_state(py_move)
-        return py_move
+        move = recommendations[0].move
+        self.update_state(move)
+        return move
 
     def _extract_python_move(self, cpp_move: Any) -> DraftMove | None:
         """Extract Python DraftMove from C++ MCTS move.

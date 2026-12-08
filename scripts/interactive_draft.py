@@ -3,15 +3,16 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-"""Interactive draft support tool with MCTS-based recommendations.
+"""Interactive draft support with a role-aware policy and optional legacy MCTS.
 
-Provides a terminal UI for live draft decision support. The user selects
-their team, provides a comfort matrix (or uses defaults), and then
-enters a 24-step draft loop where the MCTS engine recommends picks/bans.
+Provides a terminal UI for following the 24-step draft and assigning positions.
+The legacy MCTS path also accepts player comfort data.
 
 Usage::
 
-    python scripts/interactive_draft.py \\
+    python scripts/interactive_draft.py
+
+    python scripts/interactive_draft.py --legacy-mcts \\
         --checkpoint_dir checkpoints \\
         --rgcn_path models/rgcn.pt \\
         --comfort_path data/player_comfort.pt \\
@@ -21,8 +22,7 @@ Usage::
         --max_iterations 1000 \\
         --max_seconds 30
 
-Prerequisites: run the training pipeline first to produce a model
-checkpoint, RGCN embeddings, and player comfort map.
+Run scripts/train_role_drafter.py to create the default checkpoint.
 """
 
 import argparse
@@ -30,6 +30,7 @@ import logging
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 from rich.console import Console
@@ -46,8 +47,17 @@ if torch.cuda.is_available():
 
 from dota2drafter.models.match_network import MatchNetwork
 from dota2drafter.processor.hero_indexer import HeroIndexer
-from dota2drafter.search.mcts_agent import Dota2DraftAgent
-from dota2drafter.search.state import DRAFT_SCHEDULE, DraftMove
+from dota2drafter.models.checkpoint import (
+    attention_heads, inference_dimensions, model_weights, value_temperature,
+)
+from dota2drafter.processor.patch_catalog import LATEST_PATCH_ID
+from dota2drafter.processor.draft_schedule import DRAFT_SCHEDULE, get_draft_schedule
+from dota2drafter.models.role_drafter import CHECKPOINT_FORMAT, DEFAULT_CHECKPOINT, RoleAwareDrafter
+from dota2drafter.models.role_drafter import teams_from_drafts
+from dota2drafter.models.roster_forecast import roster_tensor
+
+if TYPE_CHECKING:
+    from dota2drafter.search.state import DraftMove
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -60,7 +70,7 @@ from dota2drafter.config import load_config
 def parse_args(config=None, args=None) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
-        description="Interactive MCTS draft decision support tool.",
+        description="Interactive role-aware draft decision support tool.",
     )
     parser.add_argument(
         "--config",
@@ -89,9 +99,17 @@ def parse_args(config=None, args=None) -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint_dir",
         type=str,
-        default="./checkpoints",
-        help="Directory for model checkpoints (default: ./checkpoints)",
+        default=None,
+        help="Use best_model.pt from this legacy checkpoint directory",
     )
+    parser.add_argument("--checkpoint_path", type=Path, help="Explicit checkpoint file")
+    parser.add_argument("--legacy-mcts", action="store_true", help="Use a legacy MCTS checkpoint")
+    parser.add_argument("--rank-by-value", action="store_true",
+                        help="Rerank the top role-aware picks by one-ply win probability")
+    parser.add_argument("--radiant_players", "--radiant-players",
+                        help="Five comma-separated Radiant account IDs for the win forecast")
+    parser.add_argument("--dire_players", "--dire-players",
+                        help="Five comma-separated Dire account IDs for the win forecast")
     parser.add_argument(
         "--frozen_embeddings_path",
         type=str,
@@ -100,7 +118,7 @@ def parse_args(config=None, args=None) -> argparse.Namespace:
     )
     
     d_model_default = config.model.d_model if config else 64
-    nhead_default = config.model.nhead if config else 4
+    nhead_default = config.model.nhead if config else None
     num_layers_default = config.model.num_layers_transformer if config else 2
     dim_feedforward_default = config.model.dim_feedforward if config else 128
     dropout_default = config.model.dropout if config else 0.1
@@ -128,6 +146,7 @@ def parse_args(config=None, args=None) -> argparse.Namespace:
     parser.add_argument(
         "--max_seconds", type=float, default=30.0, help="Max MCTS search time (default: 30)"
     )
+    parser.add_argument("--first-pick-side", choices=("radiant", "dire"), default="dire")
     parser.add_argument(
         "--max_candidates", type=int, default=20, help="Max candidate moves to evaluate per MCTS node (default: 20)"
     )
@@ -224,12 +243,12 @@ def load_h_gnn(
     device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     """Load RGCN embeddings, dynamically extracting them if a state_dict is provided."""
-    h_gnn_loaded = torch.load(rgcn_path, weights_only=True)
+    h_gnn_loaded = torch.load(rgcn_path, weights_only=True, map_location=device)
     if isinstance(h_gnn_loaded, dict) and any(k.startswith("rgcn_layers.") for k in h_gnn_loaded):
         from dota2drafter.embeddings.data_extractor import DataExtractor
         from dota2drafter.embeddings.rgcn import HeroRGCN
 
-        frozen_weights = torch.load(frozen_embeddings_path, weights_only=True)
+        frozen_weights = torch.load(frozen_embeddings_path, weights_only=True, map_location=device)
 
         rgcn_model = HeroRGCN.load(
             path=rgcn_path,
@@ -238,7 +257,7 @@ def load_h_gnn(
         )
 
         extractor = DataExtractor(num_heroes=max_hero_idx)
-        batches = extractor.load_batches(data_dir)
+        batches = extractor.load_batches(data_dir, training_only=True)
         hero_graph = extractor.build_pruned_hero_graph(
             batches,
             wilson_threshold=wilson_threshold,
@@ -284,6 +303,8 @@ def display_recommendations(
     step: int,
     hero_names: dict[int, str],
     top_n: int,
+    *,
+    schedule=DRAFT_SCHEDULE,
 ) -> None:
     """Display MCTS recommendations as a rich table.
 
@@ -293,7 +314,7 @@ def display_recommendations(
         hero_names: Mapping from hero index to name.
         top_n: Number of recommendations to show.
     """
-    schedule_action, schedule_team = DRAFT_SCHEDULE[step]
+    schedule_action, schedule_team = schedule[step]
     team_name = "Radiant" if schedule_team == 0 else "Dire"
     action_word = "pick" if schedule_action == "pick" else "ban"
 
@@ -323,7 +344,7 @@ def display_recommendations(
             str(rank),
             hero_name,
             action_word,
-            f"{win_prob:.3f}",
+            f"{win_prob:.3f}" if win_prob is not None else "—",
             f"{prior_prob:.3f}",
             str(visit_count),
         )
@@ -368,7 +389,8 @@ def display_principal_variation(variation: list[DraftMove], hero_names: dict[int
     console.print(table)
 
 
-def get_user_move(step: int, hero_names: dict[int, str]) -> DraftMove | None:
+def get_user_move(step, hero_names, *, schedule=DRAFT_SCHEDULE, allowed_heroes=None,
+                  return_hero_id=False):
     """Prompt the user to input their draft action by entering a hero name.
 
     Args:
@@ -376,9 +398,9 @@ def get_user_move(step: int, hero_names: dict[int, str]) -> DraftMove | None:
         hero_names: Mapping from contiguous hero index to name.
 
     Returns:
-        DraftMove for the user's choice, or None to skip.
+        The selected hero ID or a legacy DraftMove.
     """
-    schedule_action, schedule_team = DRAFT_SCHEDULE[step]
+    schedule_action, schedule_team = schedule[step]
     team_name = "Radiant" if schedule_team == 0 else "Dire"
     action_word = "pick" if schedule_action == "pick" else "ban"
 
@@ -422,6 +444,13 @@ def get_user_move(step: int, hero_names: dict[int, str]) -> DraftMove | None:
                 continue
 
         if match_idx is not None:
+            if allowed_heroes is not None and match_idx not in allowed_heroes:
+                console.print("[bold red]That hero is unavailable. Choose another hero.[/bold red]")
+                continue
+            if return_hero_id:
+                return match_idx
+            from dota2drafter.search.state import DraftMove
+
             return DraftMove(
                 hero_id=match_idx,
                 is_pick=(schedule_action == "pick"),
@@ -430,6 +459,92 @@ def get_user_move(step: int, hero_names: dict[int, str]) -> DraftMove | None:
             )
 
         console.print(f"[bold red]Hero '{hero_input}' not found. Please try again.[/bold red]")
+
+
+@torch.no_grad()
+def run_role_draft(model: RoleAwareDrafter, hero_names, args, device) -> None:
+    schedule = get_draft_schedule(0 if args.first_pick_side == "radiant" else 1)
+    side = console.input("Your team ([bold]1[/bold] Radiant / [bold]2[/bold] Dire): ").strip()
+    while side not in ("1", "2"):
+        if side.lower() in {"q", "quit", "exit"}:
+            return
+        side = console.input("Enter 1 for Radiant or 2 for Dire: ").strip()
+    active = int(side) - 1
+    draft = torch.tensor([[(kind == "pick"), team, -1, i]
+                          for i, (kind, team) in enumerate(schedule)],
+                         dtype=torch.float32, device=device).unsqueeze(0)
+    rosters = roster_tensor(
+        [int(p) for p in args.radiant_players.split(",")] if args.radiant_players else None,
+        [int(p) for p in args.dire_players.split(",")] if args.dire_players else None,
+        device,
+    )
+    if rosters is not None:
+        forecast = model.roster_forecast
+        if forecast is not None and forecast.gap(rosters)[1].item():
+            prob = model.forecast(teams_from_drafts(draft), rosters).item()
+            console.print(f"Pre-draft forecast · Radiant {prob:.2%} · Dire {1 - prob:.2%}")
+        else:
+            console.print("Using the hero-only win forecast for these rosters.")
+    available = set(range(1, model.hero_count + 1))
+    hero_names = {i: hero_names.get(i, f"Hero {i}") for i in sorted(available)}
+    for step, (kind, team) in enumerate(schedule):
+        hero = None
+        if team == active:
+            turn = torch.tensor([step], device=device)
+            scores = model.policy_logits(draft, turn)[0]
+            cap = max(args.max_candidates, args.top_n) if args.rank_by_value else args.top_n
+            cap = min(cap, int(scores.isfinite().sum()))
+            candidates = scores.topk(cap).indices
+            probabilities = scores.softmax(0)
+            if kind == "pick":
+                branches = draft.repeat(len(candidates), 1, 1)
+                branches[:, step, 2] = candidates
+                estimates = model.forecast(teams_from_drafts(branches), rosters)
+                if active == 1:
+                    estimates = 1 - estimates
+                if args.rank_by_value:
+                    values = model.predict_proba(branches)
+                    if active == 1:
+                        values = 1 - values
+                    order = values.argsort(descending=True, stable=True)
+                    candidates, estimates = candidates[order], estimates[order]
+            table = Table(title=f"Step {step + 1}: role-aware {kind} recommendations")
+            table.add_column("Hero")
+            table.add_column("Policy", justify="right")
+            if kind == "pick":
+                table.add_column("Win estimate after pick", justify="right")
+            for rank, index in enumerate(candidates[:args.top_n].tolist()):
+                cells = [hero_names[index], f"{probabilities[index]:.1%}"]
+                if kind == "pick":
+                    cells.append(f"{estimates[rank]:.1%}")
+                table.add_row(*cells)
+            console.print(table)
+            if len(candidates) and console.input("Accept top recommendation? [y/n]: ").strip().lower() == "y":
+                hero = int(candidates[0])
+        if hero is None:
+            hero = get_user_move(step, hero_names, schedule=schedule, allowed_heroes=available,
+                                 return_hero_id=True)
+        draft[0, step, 2] = hero
+        available.remove(hero)
+    ranked_teams = torch.stack([
+        draft[0, (draft[0, :, 0] == 1) & (draft[0, :, 1] == team), 2].long()
+        for team in (0, 1)
+    ])
+    assignments, credible = model.positions(ranked_teams)
+    table = Table(title="Final role assignments")
+    table.add_column("Position")
+    table.add_column("Radiant")
+    table.add_column("Dire")
+    slots = [{slot: hero_names[hero] for slot, hero in zip(position, heroes, strict=True)}
+             for position, heroes in zip(assignments.tolist(), ranked_teams.tolist(), strict=True)]
+    for position in range(1, 6):
+        table.add_row(str(position), slots[0][position], slots[1][position])
+    console.print(table)
+    for team, valid in zip(("Radiant", "Dire"), credible.tolist(), strict=True):
+        if not valid:
+            console.print(f"[yellow]{team} has no fully supported position assignment.[/yellow]")
+    prob = model.forecast(ranked_teams.unsqueeze(0), rosters).item()
+    console.print(f"Radiant win probability {prob:.2%} · Dire win probability {1 - prob:.2%}")
 
 
 def main() -> None:
@@ -455,35 +570,40 @@ def main() -> None:
     console.print(f"[bold blue]Using device: {device}[/bold blue]")
 
     # Load checkpoint
-    checkpoint_dir = Path(args.checkpoint_dir)
-    best_checkpoint = checkpoint_dir / "best_model.pt"
+    legacy = args.legacy_mcts or args.checkpoint_dir is not None
+    best_checkpoint = args.checkpoint_path or (
+        Path(args.checkpoint_dir or "checkpoints") / "best_model.pt" if legacy
+        else DEFAULT_CHECKPOINT
+    )
     if not best_checkpoint.exists():
         console.print(f"[bold red]Error:[/bold red] Best checkpoint not found: {best_checkpoint}")
-        console.print("[bold yellow]Hint:[/bold yellow] Run training first with --mode train")
+        console.print("Train first with scripts/train_role_drafter.py or supply a checkpoint.")
         sys.exit(1)
 
-    # Load RGCN embeddings
-    rgcn_path = Path(args.rgcn_path)
-    if not rgcn_path.exists():
-        console.print(f"[bold red]Error:[/bold red] RGCN model not found: {rgcn_path}")
-        sys.exit(1)
+    checkpoint = torch.load(best_checkpoint, weights_only=True, map_location=device)
+    if checkpoint.get("format") == CHECKPOINT_FORMAT:
+        if args.top_n < 1 or args.max_candidates < 1:
+            raise ValueError("Recommendation limits must be positive")
+        indexer = load_hero_indexer(args.data_dir)
+        model = RoleAwareDrafter.from_checkpoint(checkpoint, sorted(indexer.get_mapping()), device)
+        run_role_draft(model, load_hero_names(args.hero_mapping, indexer), args, device)
+        return
+
+    from dota2drafter.search.mcts_agent import Dota2DraftAgent
 
     comfort_path = Path(args.comfort_path)
     if not comfort_path.exists():
         console.print(f"[bold red]Error:[/bold red] Comfort map not found: {comfort_path}")
         sys.exit(1)
 
-    console.print("[bold blue]Loading RGCN embeddings...[/bold blue]")
-    h_gnn = load_h_gnn(
-        rgcn_path,
-        Path(args.frozen_embeddings_path),
-        args.num_heroes,
-        args.d_model,
-        Path(args.data_dir),
-        wilson_threshold=args.wilson_threshold,
-        gamma=args.gamma,
-        device=device,
-    )
+    state_dict = model_weights(checkpoint)
+    h_gnn = state_dict.get("match_network.h_gnn")
+    if h_gnn is None:
+        h_gnn = load_h_gnn(
+            Path(args.rgcn_path), Path(args.frozen_embeddings_path), args.num_heroes,
+            args.d_model, Path(args.data_dir), wilson_threshold=args.wilson_threshold,
+            gamma=args.gamma, device=device,
+        )
 
     console.print("[bold blue]Loading comfort map...[/bold blue]")
     player_comfort_map = torch.load(args.comfort_path, weights_only=True)
@@ -498,25 +618,25 @@ def main() -> None:
 
     # Build model
     console.print("[bold blue]Loading model...[/bold blue]")
-    model = MatchNetwork(
+    dimensions = dict(
         d_model=args.d_model,
-        nhead=args.nhead,
         num_layers=args.num_layers,
         dim_feedforward=args.dim_feedforward,
-        dropout=args.dropout,
         num_heroes=args.num_heroes,
         player_input_dim=player_input_dim,
+    )
+    dimensions.update(inference_dimensions(state_dict))
+    player_input_dim = dimensions["player_input_dim"]
+    model = MatchNetwork(
+        **dimensions,
+        nhead=attention_heads(checkpoint, args.nhead),
+        dropout=args.dropout,
         h_gnn=h_gnn,
     ).to(device)
 
     # Load checkpoint into model
-    checkpoint = torch.load(best_checkpoint, weights_only=True, map_location=device)
-    if isinstance(checkpoint, dict) and "model_state" in checkpoint:
-        model.load_state_dict(checkpoint["model_state"])
-    elif isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
-        model.load_state_dict(checkpoint["model_state_dict"])
-    else:
-        model.load_state_dict(checkpoint)
+    model.load_state_dict(state_dict)
+    model.match_network.temperature = value_temperature(checkpoint)
     model.eval()
 
     # Load hero names
@@ -566,11 +686,7 @@ def main() -> None:
     import pymcts
     pymcts.set_rollout_threads(args.num_search_threads)
     
-    # Initialize the draft agent
-    
-    # We pass the absolute latest patch ID (which corresponds to 7.41f)
-    # to evaluate all games in the current meta.
-    patch_tensor = torch.tensor([22], dtype=torch.long, device=device)
+    patch_tensor = torch.tensor([LATEST_PATCH_ID], dtype=torch.long, device=device)
     
     # Wrap model to automatically inject the patch_tensor
     class PatchWrappedModel(torch.nn.Module):
@@ -581,6 +697,9 @@ def main() -> None:
         def predict_proba(self, x_draft, player_comfort):
             expanded_patch = self.p.expand(x_draft.size(0))
             return self.model.predict_proba(x_draft, player_comfort, patch_ids=expanded_patch)
+        @property
+        def value_temperature(self):
+            return self.model.value_temperature
         def forward(self, x_draft, player_comfort, *args, **kwargs):
             expanded_patch = self.p.expand(x_draft.size(0))
             return self.model(x_draft, player_comfort, patch_ids=expanded_patch, *args, **kwargs)
@@ -603,6 +722,7 @@ def main() -> None:
         top_n=args.top_n,
         hero_indexer=hero_indexer,
         max_candidates=args.max_candidates,
+        first_pick_team=0 if args.first_pick_side == "radiant" else 1,
     )
 
     # Main draft loop
@@ -616,74 +736,44 @@ def main() -> None:
         border_style="yellow",
     ))
 
-    total_steps = 24
-    for step in range(total_steps):
-        schedule_action, schedule_team = DRAFT_SCHEDULE[step]
-        action_word = "pick" if schedule_action == "pick" else "ban"
+    schedule = agent.state.schedule
+    total_steps = len(schedule)
+    for step, (schedule_action, schedule_team) in enumerate(schedule):
+        acting_team = "Radiant" if schedule_team == 0 else "Dire"
+        console.print(f"\n[bold cyan]Step {step + 1}/{total_steps}[/bold cyan] "
+                      f"[bold]{acting_team} {schedule_action}[/bold]")
 
-        # Check whose turn it is
-        is_my_turn = (schedule_team == active_team)
-
-        if is_my_turn:
-            # MCTS recommends
-            console.print(f"\n[bold cyan]Step {step + 1}/{total_steps}[/bold cyan] "
-                         f"[bold]{team_name} {action_word}[/bold] - MCTS searching...")
-
-            start_time = time.time()
+        move = None
+        if schedule_team == active_team:
+            started = time.monotonic()
+            root = agent.agent.tree.root
+            previous_visits = root.visit_count
             recommendations = agent.search()
-            elapsed = time.time() - start_time
-
             if recommendations:
-                # Log the actual number of iterations completed
-                actual_iterations = agent.agent.tree.root.visit_count if agent.agent.tree and agent.agent.tree.root else 0
-                console.print(f"[dim]Search completed in {elapsed:.1f}s ({actual_iterations} iterations)[/dim]")
-
-                display_recommendations(recommendations, step, hero_names, args.top_n)
+                elapsed = time.monotonic() - started
+                iterations = root.visit_count - previous_visits
+                console.print(f"[dim]Search completed in {elapsed:.1f}s ({iterations} iterations)[/dim]")
+                display_recommendations(recommendations, step, hero_names, args.top_n,
+                                        schedule=schedule)
                 display_principal_variation(agent.get_principal_variation(), hero_names)
-
-                # Ask user to confirm or pick from recommendations
-                console.print()
-                choice = console.input(
-                    "[bold]Accept top recommendation? [y/n]: [/bold]"
-                ).strip().lower()
-
-                if choice != "y":
-                    # Let user override
-                    move = get_user_move(step, hero_names)
-                    if move is None:
-                        move = recommendations[0].move
-                else:
+                choice = console.input("[bold]Accept top recommendation? [y/n]: [/bold]")
+                if choice.strip().lower() == "y":
                     move = recommendations[0].move
 
-                hero_name = hero_names.get(move.hero_id, f"Hero {move.hero_id}")
-                action_past = "Picked" if move.is_pick else "Banned"
-                team_str = "Radiant" if move.team == 0 else "Dire"
-                console.print(f"[bold green]{team_str} {action_past} {hero_name} (Step {step + 1})[/bold green]")
-                agent.update_state(move)
-            else:
-                console.print("[bold red]No valid moves available.[/bold red]")
-        else:
-            # Opponent's turn - user inputs
-            opponent_name = "Dire" if active_team == 0 else "Radiant"
-            console.print(f"\n[bold cyan]Step {step + 1}/{total_steps}[/bold cyan] "
-                         f"[bold]{opponent_name} {action_word}[/bold]")
+        if move is None:
+            legal_heroes = {candidate.hero_id for candidate in agent.state.actions_to_try()}
+            move = get_user_move(step, hero_names, schedule=schedule, allowed_heroes=legal_heroes)
 
-            move = get_user_move(step, hero_names)
-            if move is None:
-                console.print("[bold yellow]Skipping opponent move.[/bold yellow]")
-                continue
-
-            hero_name = hero_names.get(move.hero_id, f"Hero {move.hero_id}")
-            action_past = "Picked" if move.is_pick else "Banned"
-            team_str = "Radiant" if move.team == 0 else "Dire"
-            console.print(f"[bold green]{team_str} {action_past} {hero_name} (Step {step + 1})[/bold green]")
-            agent.update_state(move)
+        agent.update_state(move)
+        hero_name = hero_names.get(move.hero_id, f"Hero {move.hero_id}")
+        action_past = "Picked" if move.is_pick else "Banned"
+        console.print(f"[bold green]{acting_team} {action_past} {hero_name} (Step {step + 1})[/bold green]")
 
     # Final summary
     console.print()
     console.print(Panel(
         "[bold]Draft Complete![/bold]\n\n"
-        "The full draft tree has been explored.",
+        "All picks and bans have been recorded.",
         title="[bold green]Session Complete[/bold green]",
         border_style="green",
     ))

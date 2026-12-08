@@ -34,7 +34,9 @@ from dota2drafter.api.stratz_client import StratzClient
 from dota2drafter.config import OutputConfig, StratzConfig, load_config
 from dota2drafter.dataset.builder import DatasetBuilder
 from dota2drafter.processor.hero_indexer import HeroIndexer
-from dota2drafter.processor.tensor_transformer import ProcessedMatch, get_patch_id
+from dota2drafter.processor.patch_catalog import get_patch_id
+from dota2drafter.processor.positions import positions_for_draft
+from dota2drafter.processor.tensor_transformer import ProcessedMatch
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -191,6 +193,7 @@ def process_pub_match(
         dire_players=dire_players,
         radiant_heroes=radiant_heroes,
         dire_heroes=dire_heroes,
+        positions=positions_for_draft(x_tensor, players, hero_indexer.get_mapping()),
     )
 
 

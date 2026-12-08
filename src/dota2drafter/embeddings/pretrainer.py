@@ -91,6 +91,7 @@ def train_embeddings(
         data_dir,
         include_pubs=include_pubs,
         pub_data_dir=pub_data_dir,
+        training_only=True,
     )
 
     max_hero_idx = 0

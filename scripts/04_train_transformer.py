@@ -49,8 +49,12 @@ if torch.cuda.is_available():
     torch.backends.cuda.enable_math_sdp(True)
     torch.backends.cudnn.benchmark = True
 
+from dota2drafter.dataset.holdout import batch_patch_ids, training_pub_rows, validation_holdout
+from dota2drafter.models.checkpoint import (
+    attention_heads, inference_dimensions, model_weights, value_temperature,
+)
 from dota2drafter.models.match_network import MatchNetwork
-from dota2drafter.training.transformer_trainer import TransformerTrainer, TrainingConfig
+from dota2drafter.training.transformer_trainer import PlayerComfortDataset, TransformerTrainer, TrainingConfig
 from dota2drafter.processor.hero_indexer import HeroIndexer
 
 logger = logging.getLogger(__name__)
@@ -338,6 +342,7 @@ def load_data(data_dir: str):
     """Load all match batches from the data directory."""
     x_drafts, y_labels, radiant_players, dire_players = [], [], [], []
     patch_ids_list = []
+    has_patches = False
     match_ids_list = []
     data_path = Path(data_dir)
 
@@ -349,6 +354,8 @@ def load_data(data_dir: str):
             continue
 
         match_ids = batch.get("match_ids")
+        patches = batch_patch_ids(batch)
+        has_patches |= "patch_ids" in batch
         for i in range(len(batch["x"])):
             x_drafts.append(batch["x"][i])
             y_labels.append(batch["y"][i])
@@ -360,22 +367,18 @@ def load_data(data_dir: str):
                 match_ids_list.append(f"{pt_file.stem}_{i}")
 
             # Extract patch IDs if present in the dataset
-            if "patch_ids" in batch:
-                patch_ids_list.append(
-                    batch["patch_ids"][i].item()
-                    if hasattr(batch["patch_ids"][i], "item")
-                    else batch["patch_ids"][i]
-                )
+            patch_ids_list.append(patches[i])
 
-    patch_ret = patch_ids_list if patch_ids_list else None
+    patch_ret = patch_ids_list if has_patches else None
     match_ret = match_ids_list if match_ids_list else None
     return x_drafts, y_labels, radiant_players, dire_players, patch_ret, match_ret
 
 
-def load_pub_data(data_dir: str):
+def load_pub_data(data_dir: str, *, cutoff: tuple[int, int | None] | None = None):
     """Load high-MMR pub match batches from the data directory (games_batch_*.pt)."""
     x_pubs, y_pubs = [], []
     patch_ids_list = []
+    has_patches = False
     data_path = Path(data_dir)
 
     pub_files = sorted(data_path.glob("games_batch_*.pt"))
@@ -390,17 +393,16 @@ def load_pub_data(data_dir: str):
             console.print(f"[bold yellow]Warning:[/bold yellow] Could not load {pt_file}: {e}, skipping.")
             continue
 
-        for i in range(len(batch["x"])):
-            x_pubs.append(batch["x"][i])
-            y_pubs.append(batch["y"][i])
-            if "patch_ids" in batch:
-                patch_ids_list.append(
-                    batch["patch_ids"][i].item()
-                    if hasattr(batch["patch_ids"][i], "item")
-                    else batch["patch_ids"][i]
-                )
+        rows = training_pub_rows(batch, cutoff)
+        if rows:
+            patches = batch_patch_ids(batch)
+            has_patches |= "patch_ids" in batch
+            for i in rows:
+                x_pubs.append(batch["x"][i])
+                y_pubs.append(batch["y"][i])
+                patch_ids_list.append(patches[i])
 
-    patch_ids = patch_ids_list if patch_ids_list else None
+    patch_ids = patch_ids_list if has_patches else None
     return x_pubs, y_pubs, patch_ids
 
 
@@ -415,12 +417,12 @@ def load_h_gnn(
         device: torch.device | str = "cpu",
     ) -> torch.Tensor:
         """Load RGCN embeddings, dynamically extracting them if a state_dict is provided."""
-        h_gnn_loaded = torch.load(rgcn_path, weights_only=True)
+        h_gnn_loaded = torch.load(rgcn_path, weights_only=True, map_location=device)
         if isinstance(h_gnn_loaded, dict) and any(k.startswith("rgcn_layers.") for k in h_gnn_loaded):
             from dota2drafter.embeddings.rgcn import HeroRGCN
             from dota2drafter.embeddings.data_extractor import DataExtractor
 
-            frozen_weights = torch.load(frozen_embeddings_path, weights_only=True)
+            frozen_weights = torch.load(frozen_embeddings_path, weights_only=True, map_location=device)
 
             rgcn_model = HeroRGCN.load(
                 path=rgcn_path,
@@ -429,7 +431,7 @@ def load_h_gnn(
             )
 
             extractor = DataExtractor(num_heroes=max_hero_idx)
-            batches = extractor.load_batches(data_dir)
+            batches = extractor.load_batches(data_dir, training_only=True)
             hero_graph = extractor.build_pruned_hero_graph(
                 batches,
                 wilson_threshold=wilson_threshold,
@@ -553,7 +555,9 @@ def main() -> None:
         x_pubs, y_pubs, patch_ids_pubs = [], [], None
         if args.stage == 1:
             console.print(f"[bold blue]Loading high-MMR pub games from {args.pub_data_dir}...[/bold blue]")
-            x_pubs, y_pubs, patch_ids_pubs = load_pub_data(args.pub_data_dir)
+            x_pubs, y_pubs, patch_ids_pubs = load_pub_data(
+                args.pub_data_dir, cutoff=validation_holdout(len(x_drafts), patch_ids, match_ids)[1],
+            )
             if not x_pubs:
                 console.print(
                     f"[bold yellow]Warning:[/bold yellow] No pub games found in {args.pub_data_dir}. "
@@ -633,11 +637,6 @@ def main() -> None:
             console.print("[bold yellow]Hint:[/bold yellow] Run training first with --mode train")
             sys.exit(1)
 
-        rgcn_path = Path(args.rgcn_path)
-        if not rgcn_path.exists():
-            console.print(f"[bold red]Error:[/bold red] RGCN model not found: {rgcn_path}")
-            sys.exit(1)
-
         comfort_path = Path(args.comfort_path)
         if not comfort_path.exists():
             console.print(f"[bold red]Error:[/bold red] Comfort map not found: {comfort_path}")
@@ -654,19 +653,16 @@ def main() -> None:
 
         device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
-        h_gnn = load_h_gnn(
-            Path(args.rgcn_path),
-            Path(args.frozen_embeddings_path),
-            max_hero_idx,
-            args.d_model,
-            Path(args.data_dir),
-            device=device,
-        )
+        checkpoint = torch.load(best_checkpoint, weights_only=True, map_location=device)
+        state_dict = model_weights(checkpoint)
+        h_gnn = state_dict.get("match_network.h_gnn")
+        if h_gnn is None:
+            h_gnn = load_h_gnn(
+                Path(args.rgcn_path), Path(args.frozen_embeddings_path), max_hero_idx,
+                args.d_model, Path(args.data_dir), device=device,
+            )
         player_comfort_map = torch.load(args.comfort_path, weights_only=True)
 
-        console.print("[bold blue]Loading hero indexer...[/bold blue]")
-        hero_indexer = load_hero_indexer(args.data_dir)
-        # The comfort matrix was built using the full vocab size from hero_indexer (which can be larger than max_hero_idx seen in current batches)
         if len(player_comfort_map) > 0:
             first_tensor = next(iter(player_comfort_map.values()))
             player_input_dim = first_tensor.size(-1)
@@ -680,34 +676,37 @@ def main() -> None:
             max_p = max([p.item() if hasattr(p, 'item') else p for p in patch_ids])
             num_patches_dynamic = max(30, max_p + 10)
 
-        model = MatchNetwork(
+        dimensions = dict(
             d_model=args.d_model,
-            nhead=args.nhead,
             num_layers=args.num_layers,
             dim_feedforward=args.dim_feedforward,
-            dropout=args.dropout,
             num_heroes=max_hero_idx,
             player_input_dim=player_input_dim,
-            h_gnn=h_gnn,
             num_patches=num_patches_dynamic,
+        )
+        dimensions.update(inference_dimensions(state_dict))
+        player_input_dim = dimensions["player_input_dim"]
+        model = MatchNetwork(
+            **dimensions,
+            nhead=attention_heads(checkpoint, args.nhead),
+            dropout=args.dropout,
+            h_gnn=h_gnn,
         ).to(device)
 
-        config = TrainingConfig(device=str(device))
-        trainer_instance = TransformerTrainer(model, config)
-        trainer_instance.load_checkpoint(best_checkpoint)
+        model.load_state_dict(state_dict)
+        model.match_network.temperature = value_temperature(checkpoint)
+        model.eval()
 
         console.print(f"[bold blue]Running prediction on {len(x_drafts)} matches...[/bold blue]")
-        for i in range(min(5, len(x_drafts))):
+        dataset = PlayerComfortDataset(
+            x_drafts[:5], y_labels[:5], radiant_players[:5], dire_players[:5],
+            player_comfort_map=player_comfort_map, player_input_dim=player_input_dim,
+            match_ids=match_ids[:5] if match_ids is not None else [],
+        )
+        for i in range(len(dataset)):
             x_draft = x_drafts[i].unsqueeze(0).to(device)
 
-            # Build player comfort tensor for this match
-            comfort_rows = []
-            for account_id in radiant_players[i] + dire_players[i]:
-                if account_id in player_comfort_map:
-                    comfort_rows.append(player_comfort_map[account_id])
-                else:
-                    comfort_rows.append(torch.zeros(player_input_dim))
-            player_comfort = torch.stack(comfort_rows).unsqueeze(0).to(device)
+            player_comfort = dataset[i][1].unsqueeze(0).to(device)
 
             match_patch_id = None
             if patch_ids is not None:

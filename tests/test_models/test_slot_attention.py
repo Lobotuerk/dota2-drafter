@@ -233,3 +233,50 @@ def test_slot_attention_training_gradient():
     for name, param in model.named_parameters():
         if param.requires_grad and "w_patch" not in name and "film_" not in name:
             assert param.grad is not None, f"No gradient for {name}"
+
+
+def test_draft_action_legality_masking():
+    """Verify that heroes drafted at past steps (< t) and padding hero 0 are masked out."""
+    d_model = 64
+    num_heroes = 120
+    batch_size = 1
+
+    head = _build_slot_head(d_model=d_model, num_heroes=num_heroes)
+    head.eval()
+
+    x_draft = torch.zeros(batch_size, 24, 4)
+    # Step 0 picks hero 10
+    x_draft[0, 0, 0] = 1.0
+    x_draft[0, 0, 1] = 0.0
+    x_draft[0, 0, 2] = 10.0
+    x_draft[0, 0, 3] = 0.0
+
+    # Step 1 bans hero 25
+    x_draft[0, 1, 0] = 0.0
+    x_draft[0, 1, 1] = 1.0
+    x_draft[0, 1, 2] = 25.0
+    x_draft[0, 1, 3] = 1.0
+
+    # Steps 2..23 unmade
+    x_draft[0, 2:, 2] = -1.0
+
+    decoder_output = torch.randn(batch_size, 24, d_model)
+
+    with torch.no_grad():
+        logits = head(decoder_output, x_draft)
+
+    # Hero 0 is always illegal (-1e9) at all steps
+    assert torch.all(logits[0, :, 0] <= -1e8), "Hero 0 must be masked out as illegal"
+
+    # At step 0: no prior heroes, so hero 10 and 25 must be legal
+    assert logits[0, 0, 10] > -1e8, "Hero 10 should be legal at step 0"
+    assert logits[0, 0, 25] > -1e8, "Hero 25 should be legal at step 0"
+
+    # At step 1: hero 10 was drafted at step 0, so hero 10 must be masked out as illegal
+    assert logits[0, 1, 10] <= -1e8, "Hero 10 must be masked out at step 1"
+    assert logits[0, 1, 25] > -1e8, "Hero 25 should be legal at step 1"
+
+    # At step 2: both hero 10 and hero 25 were drafted, so both must be masked out as illegal
+    assert logits[0, 2, 10] <= -1e8, "Hero 10 must be masked out at step 2"
+    assert logits[0, 2, 25] <= -1e8, "Hero 25 must be masked out at step 2"
+    assert logits[0, 2, 30] > -1e8, "Hero 30 should remain legal at step 2"

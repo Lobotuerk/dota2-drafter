@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from rich.console import Console
 from rich.logging import RichHandler
@@ -45,31 +46,23 @@ async def _process_match(
 ) -> str:
     """Fetch and process a single match using STRATZ first, with OpenDota fallback."""
     try:
-        match_data = await stratz_client.fetch_match_details(match_id)
+        stratz_data = await stratz_client.fetch_match_details(match_id)
+        processed = transformer.transform(stratz_data, source="stratz") if stratz_data is not None else None
+        opendota_data = None
+        if processed is None:
+            opendota_data = await opendota_client.fetch_match(int(match_id))
+            if opendota_data is not None:
+                processed = transformer.transform(opendota_data, source="opendota")
+                if processed is not None and stratz_data and stratz_data.get("players"):
+                    processed.positions = transformer.stratz_positions(processed.x_tensor, stratz_data["players"])
 
-        if match_data is None:
-            match_id_int = int(match_id)
-            match_data = await opendota_client.fetch_match(match_id_int)
-
-        if match_data is None:
+        if stratz_data is None and opendota_data is None:
             state_db.mark_failed(match_id, "No data from either STRATZ or OpenDota API")
             return "failed"
-
-        source = "stratz" if match_data.get("draft") else "opendota"
-        processed = transformer.transform(match_data, source=source)
 
         if processed is None:
             state_db.mark_invalid(match_id)
             return "invalid"
-
-        radiant_win = match_data.get("radiantWin")
-        if radiant_win is None:
-            radiant_win = match_data.get("radiant_win")
-
-        state_db.mark_completed(match_id, radiant_win)
-        dataset_builder.add(processed)
-
-        return "processed"
 
     except Exception as e:
         import aiohttp
@@ -98,6 +91,9 @@ async def _process_match(
         # For actual permanent code/schema or hard errors, mark as failed in DB
         state_db.mark_failed(match_id, str(e))
         return "failed"
+
+    dataset_builder.add(processed)
+    return "processed"
 
 
 async def _build_hero_index(
@@ -153,29 +149,29 @@ async def run_discovery_pipeline(config: PipelineConfig) -> None:
         # Merge newly discovered leagues into the human-reviewable manifest.
         manifest_file = manifest_path(config.output.directory)
         existing = load_manifest(manifest_file)
-        existing_ids = {str(entry["id"]) for entry in existing}
-        new_entries = []
+        entries = {str(entry["id"]): entry for entry in existing}
+        added = refreshed = 0
         for league in discovered:
-            if str(league["id"]) in existing_ids:
+            key = str(league["id"])
+            if key not in entries:
+                entries[key] = {**league, "review": False}
+                added += 1
                 continue
-            existing_ids.add(str(league["id"]))
-            new_entries.append(
-                {
-                    "id": league["id"],
-                    "name": league["name"],
-                    "tier": league["tier"],
-                    "review": False,
-                    "start_date": league["start_date"],
-                    "end_date": league["end_date"],
-                }
-            )
+            entry = entries[key]
+            updated = entry.copy()
+            for field, bound in (("start_date", min), ("end_date", max)):
+                dates = [date for date in (entry.get(field), league.get(field)) if date]
+                if dates:
+                    updated[field] = bound(dates)
+            if updated != entry:
+                entries[key] = updated
+                refreshed += 1
 
-        if new_entries:
-            manifest = existing + new_entries
-            _save_manifest(manifest_file, manifest)
-            console.print(f"  Added {len(new_entries)} new leagues to {manifest_file}")
+        if added or refreshed:
+            _save_manifest(manifest_file, list(entries.values()))
+            console.print(f"  Added {added} new leagues and refreshed {refreshed} in {manifest_file}")
         else:
-            console.print("  No new leagues to add to the manifest")
+            console.print("  No league changes to save")
     finally:
         await stratz_client.close()
 
@@ -192,7 +188,7 @@ async def run_match_gather_pipeline(config: PipelineConfig) -> None:
         hero_indexer = await _build_hero_index(opendota_client, stratz_client)
         validator = DraftValidator()
         transformer = TensorTransformer(hero_indexer, validator)
-        dataset_builder = DatasetBuilder(config.output)
+        dataset_builder = DatasetBuilder(config.output, on_commit=state_db.mark_completed_batch)
 
         # Load only the leagues approved for inclusion.
         approved = approved_entries(
@@ -258,28 +254,23 @@ async def _process_pending_matches(
     total_failed = 0
     batch_size = config.concurrency.max_workers
 
+    state_db.mark_completed_batch(dataset_builder.saved_match_results())
+
     while True:
-        pending = state_db.get_pending_matches(limit=batch_size)
+        pending = state_db.get_pending_matches(limit=max(batch_size, config.output.chunk_size))
         if not pending:
             break
 
-        tasks = [
-            _process_match(
-                match_id, stratz_client, opendota_client,
-                transformer, state_db, dataset_builder,
-            )
-            for match_id, league_id in pending
-        ]
-
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-
-        for result in results:
-            if isinstance(result, Exception):
-                total_failed += 1
-            elif result == "invalid":
-                total_invalid += 1
-            elif result == "processed":
-                total_processed += 1
+        for start in range(0, len(pending), batch_size):
+            results = await asyncio.gather(*(
+                _process_match(match_id, stratz_client, opendota_client, transformer,
+                               state_db, dataset_builder)
+                for match_id, _ in pending[start:start + batch_size]
+            ))
+            total_invalid += results.count("invalid")
+            total_processed += results.count("processed")
+            total_failed += results.count("failed")
+        dataset_builder.flush()
 
         console.print(
             f"  Progress: {total_processed} processed, "
@@ -290,7 +281,14 @@ async def _process_pending_matches(
 
 
 def _save_manifest(path: Path, entries: list[dict]) -> None:
-    """Write the league manifest to disk as pretty-printed JSON."""
+    """Replace the manifest after the new JSON has been written."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(entries, f, indent=2)
+    handle = NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False)
+    temporary = Path(handle.name)
+    try:
+        with handle as f:
+            json.dump(entries, f, indent=2)
+            f.write("\n")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)

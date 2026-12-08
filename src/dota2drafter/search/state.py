@@ -16,39 +16,10 @@ import logging
 import pymcts
 import torch
 
+from dota2drafter.processor.draft_schedule import DRAFT_SCHEDULE, get_draft_schedule
 from dota2drafter.processor.hero_indexer import HeroIndexer
 
 logger = logging.getLogger(__name__)
-
-# Standard Dota 2 Captains Mode draft schedule (24 steps).
-# Each tuple: (action_type, team) where action_type is 'ban' or 'pick',
-# and team is 0 (Radiant) or 1 (Dire).
-DRAFT_SCHEDULE: list[tuple[str, int]] = [
-    ("ban", 1),   # 0
-    ("ban", 1),   # 1
-    ("ban", 0),  # 2
-    ("ban", 0),  # 3
-    ("ban", 1),   # 4
-    ("ban", 0),   # 5
-    ("ban", 0),  # 6
-    ("pick", 1),  # 7
-    ("pick", 0),   # 8
-    ("ban", 1),   # 9
-    ("ban", 1),  # 10
-    ("ban", 0),  # 11
-    ("pick", 0),   # 12
-    ("pick", 1),   # 13
-    ("pick", 1),  # 14
-    ("pick", 0),  # 15
-    ("pick", 0),   # 16
-    ("pick", 1),   # 17
-    ("ban", 1),  # 18
-    ("ban", 0),  # 19
-    ("ban", 1),  # 20
-    ("ban", 0),  # 21
-    ("pick", 1),  # 22
-    ("pick", 0),  # 23
-]
 
 # Zeroed dummy step for padding rollouts to 24 steps.
 _ZERO_STEP = torch.tensor([0.0, 0.0, -1.0, 0.0], dtype=torch.float32)  # Fix rollout padding
@@ -179,6 +150,7 @@ class DraftState(pymcts.MCTS_state):
         hero_indexer: HeroIndexer | None = None,
         initial_actions: list[DraftMove] | None = None,
         max_candidates: int = 20,
+        first_pick_team: int = 1,
     ) -> None:
         """Initialize a draft state for MCTS search.
 
@@ -195,8 +167,12 @@ class DraftState(pymcts.MCTS_state):
         self.comfort_matrix = comfort_matrix
         self.active_team = active_team
         self.hero_indexer = hero_indexer
+        self.first_pick_team = first_pick_team
+        self.schedule = get_draft_schedule(first_pick_team)
         self.actions: list[DraftMove] = initial_actions if initial_actions is not None else []
         self._num_heroes = hero_indexer.get_contiguous_count() if hero_indexer else 120
+        if max_candidates < 1:
+            raise ValueError("max_candidates must be positive")
         self.max_candidates = max_candidates
         self._cached_valid_moves: list[DraftMove] | None = None
         self._cached_priors: list[float] | None = None
@@ -214,7 +190,7 @@ class DraftState(pymcts.MCTS_state):
             self._cached_valid_moves = []
             return []
             
-        schedule_action, schedule_team = DRAFT_SCHEDULE[step_idx]
+        schedule_action, schedule_team = self.schedule[step_idx]
         used_heroes = {m.hero_id for m in self.actions if m.hero_id > 0}
         
         valid_moves = []
@@ -240,6 +216,16 @@ class DraftState(pymcts.MCTS_state):
         Returns:
             A new DraftState with the move appended to actions.
         """
+        step = len(self.actions)
+        if self.is_terminal():
+            raise ValueError("The draft is complete")
+        action, team = self.schedule[step]
+        if (move.step_index, move.team, move.is_pick) != (step, team, action == "pick"):
+            raise ValueError("Move does not match the current draft step")
+        if not 1 <= move.hero_id <= self._num_heroes:
+            raise ValueError("Hero is outside the draft vocabulary")
+        if any(previous.hero_id == move.hero_id for previous in self.actions):
+            raise ValueError("Hero has already been picked or banned")
         new_actions = self.actions + [move]
         return DraftState(
             model=self.model,
@@ -248,6 +234,7 @@ class DraftState(pymcts.MCTS_state):
             hero_indexer=self.hero_indexer,
             initial_actions=new_actions,
             max_candidates=self.max_candidates,
+            first_pick_team=self.first_pick_team,
         )
 
     def clone(self) -> DraftState:
@@ -263,6 +250,7 @@ class DraftState(pymcts.MCTS_state):
             hero_indexer=self.hero_indexer,
             initial_actions=list(self.actions),
             max_candidates=self.max_candidates,
+            first_pick_team=self.first_pick_team,
         )
 
     def is_terminal(self) -> bool:
@@ -278,7 +266,7 @@ class DraftState(pymcts.MCTS_state):
         step_idx = len(self.actions)
         if step_idx >= 24:
             return False
-        _, team = DRAFT_SCHEDULE[step_idx]
+        _, team = self.schedule[step_idx]
         return team == self.active_team
 
     def print(self) -> None:
@@ -395,7 +383,13 @@ class DraftState(pymcts.MCTS_state):
             non_terminal_states = [states[idx] for idx in non_terminal_indices]
             num_states = len(non_terminal_states)
 
-            draft_tensors = [_build_tensor_from_moves(s.actions, K) for s in non_terminal_states]
+            draft_tensors = []
+            for s in non_terminal_states:
+                tensor = _build_tensor_from_moves(s.actions, K)
+                step = len(s.actions)
+                action, team = s.schedule[step]
+                tensor[step] = tensor.new_tensor([float(action == "pick"), team, -1, step])
+                draft_tensors.append(tensor)
             base_batch = torch.stack(draft_tensors, dim=0).to(device)
             comfort_base = self.comfort_matrix.unsqueeze(0).expand(num_states, -1, -1).to(device)
 
@@ -414,7 +408,10 @@ class DraftState(pymcts.MCTS_state):
 
             with torch.no_grad():
                 logits, mlm_logits = self.model(base_batch, comfort_base)
-                win_probs = torch.sigmoid(logits)
+                temperature = getattr(self.model, "value_temperature", 1.0)
+                if not isinstance(temperature, (int, float)):
+                    temperature = 1.0
+                win_probs = torch.sigmoid(logits / temperature)
 
                 policy_logits = torch.zeros(num_states, K, device=device)
                 for i, s in enumerate(non_terminal_states):
@@ -480,7 +477,7 @@ class DraftState(pymcts.MCTS_state):
         # Count how many picks this team has made before this step
         pick_count = 0
         for s in range(step_index):
-            action_type, s_team = DRAFT_SCHEDULE[s]
+            action_type, s_team = self.schedule[s]
             if action_type == "pick" and s_team == team:
                 pick_count += 1
 

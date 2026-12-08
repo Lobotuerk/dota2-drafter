@@ -26,7 +26,7 @@ def _get_wandb():
             wandb = _w
         except ImportError:
             pass
-    return wandb
+    return wandb if hasattr(wandb, "run") else None
 
 import torch
 import torch.nn as nn
@@ -34,6 +34,8 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
+from dota2drafter.dataset.holdout import split_match_indices
+from dota2drafter.models.checkpoint import model_config, model_weights, value_temperature
 from dota2drafter.models.match_network import MatchNetwork
 
 logger = logging.getLogger(__name__)
@@ -562,12 +564,14 @@ class PlayerComfortDataset(Dataset):
             Player comfort tensor of shape (10, player_input_dim).
         """
         # 1. Point-in-time match comfort lookup if available
-        if self.match_ids and idx < len(self.match_ids):
-            mid = str(self.match_ids[idx])
-            if mid in self.player_comfort_map:
-                match_tensor = self.player_comfort_map[mid]
-                if isinstance(match_tensor, torch.Tensor) and match_tensor.dim() == 2 and match_tensor.size(0) == 10:
+        if self.match_ids is not None:
+            if idx < len(self.match_ids):
+                match_tensor = self.player_comfort_map.get(str(self.match_ids[idx]))
+                if isinstance(match_tensor, torch.Tensor) and match_tensor.shape == (10, self.player_input_dim):
                     return match_tensor
+            neutral = torch.zeros((10, self.player_input_dim))
+            neutral[:, self.player_input_dim // 2 :] = 0.5
+            return neutral
 
         # 2. Fallback to per-player account_id lookup
         comfort_rows: list[torch.Tensor] = []
@@ -747,73 +751,32 @@ class TransformerTrainer:
         ntp_labels: torch.Tensor,
         weights: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute weighted cross-entropy loss for masked language modeling."""
+        """Compute self-normalized weighted cross-entropy loss for masked language modeling."""
         ce_elements = torch.nn.functional.cross_entropy(
             mlm_logits.transpose(1, 2),
             ntp_labels,
             ignore_index=-1,
             reduction="none",
         )
-        weighted_ce = ce_elements * weights
-        valid_elements = (ntp_labels != -1).sum().float()
-        return weighted_ce.sum() / torch.clamp(valid_elements, min=1.0)
+        valid_mask = (ntp_labels != -1)
+        valid_weights = weights * valid_mask.float()
+        sum_weights = valid_weights.sum()
+        if sum_weights > 0:
+            return (ce_elements * valid_weights).sum() / sum_weights
+        valid_elements = valid_mask.sum().float()
+        return (ce_elements * valid_mask.float()).sum() / torch.clamp(valid_elements, min=1.0)
 
     def _split_train_val(
         self,
         n: int,
         patch_ids: list[torch.Tensor] | None = None,
         val_ratio: float = 0.4,
+        match_ids: list[str] | None = None,
     ) -> tuple[list[int], list[int]]:
-        """Split match indices into deterministic train and validation sets.
-
-        Uses a dedicated deterministic torch.Generator to ensure that Stage 1
-        and Stage 2 partition matches identically, preventing data leakage across
-        the two stages.
-
-        Args:
-            n: Total number of match samples.
-            patch_ids: Optional list of patch ID tensors per match.
-            val_ratio: Fraction of latest-patch matches reserved for validation (default: 0.4).
-
-        Returns:
-            Tuple of (train_indices, val_indices).
-        """
-        seed = getattr(self.config, "seed", 42)
-        gen = torch.Generator().manual_seed(seed)
-
-        latest_patch_id = -1
-        if patch_ids is not None and len(patch_ids) > 0:
-            latest_patch_id = max([p.item() if hasattr(p, "item") else p for p in patch_ids])
-
-        latest_patch_indices = []
-        older_patch_indices = []
-
-        for i in range(n):
-            if patch_ids is not None:
-                p_val = patch_ids[i].item() if hasattr(patch_ids[i], "item") else patch_ids[i]
-                if p_val == latest_patch_id:
-                    latest_patch_indices.append(i)
-                else:
-                    older_patch_indices.append(i)
-            else:
-                older_patch_indices.append(i)
-
-        latest_shuffled = torch.randperm(len(latest_patch_indices), generator=gen).tolist()
-        latest_patch_indices = [latest_patch_indices[i] for i in latest_shuffled]
-
-        older_shuffled = torch.randperm(len(older_patch_indices), generator=gen).tolist()
-        older_patch_indices = [older_patch_indices[i] for i in older_shuffled]
-
-        val_size = int(len(latest_patch_indices) * val_ratio)
-        val_size = max(1, val_size) if latest_patch_indices else 0
-
-        val_indices = latest_patch_indices[:val_size]
-        train_indices = latest_patch_indices[val_size:] + older_patch_indices
-
-        train_shuffled = torch.randperm(len(train_indices), generator=gen).tolist()
-        train_indices = [train_indices[i] for i in train_shuffled]
-
-        return train_indices, val_indices
+        """Share the same match holdout as representation training."""
+        return split_match_indices(
+            n, patch_ids, match_ids, val_ratio=val_ratio, seed=self.config.seed,
+        )
 
     def _forward_value(
         self,
@@ -836,7 +799,10 @@ class TransformerTrainer:
             patch_ids=patch_batch,
             for_value=True,
         )
-        return match_net.set_transformer_head(pure_hero_embeds, x_batch)
+        try:
+            return match_net.set_transformer_head(pure_hero_embeds, x_batch, patch_ids=patch_batch)
+        except TypeError:
+            return match_net.set_transformer_head(pure_hero_embeds, x_batch)
 
     def _compute_signed_advantages(
         self,
@@ -938,7 +904,8 @@ class TransformerTrainer:
         """
         advantages = self._compute_signed_advantages(x_batch, patch_batch)
         tau = max(current_aw_tau, 1e-6)
-        w_t = torch.exp(advantages / tau)
+        scaled_adv = torch.clamp(advantages / tau, min=-15.0, max=15.0)
+        w_t = torch.exp(scaled_adv)
         w_t = torch.clamp(
             w_t,
             min=self.config.aw_clip_min,
@@ -1189,6 +1156,11 @@ class TransformerTrainer:
 
         if pubs_loader is not None and len(pubs_loader) > 0:
             logger.info("Stage 1 Phase 1: Pre-training Value Head on pub games (%d epochs, patience=%d)...", pub_epochs, pub_patience)
+            pub_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=min(pub_epochs, 20),
+                eta_min=1e-6,
+            )
             patience_counter = 0
             best_pub_brier = float("inf")
             best_pub_state = None
@@ -1210,7 +1182,9 @@ class TransformerTrainer:
                     )
 
                     logits = self._forward_value(x_batch, patch_batch)
-                    loss = F.binary_cross_entropy_with_logits(logits, y_batch)
+                    eps_smooth = 0.10
+                    y_smooth = y_batch * (1.0 - 2.0 * eps_smooth) + eps_smooth
+                    loss = F.binary_cross_entropy_with_logits(logits, y_smooth)
 
                     optimizer.zero_grad()
                     loss.backward()
@@ -1226,6 +1200,7 @@ class TransformerTrainer:
                     train_loss += loss.item()
                     train_batches += 1
 
+                pub_scheduler.step()
                 avg_train_loss = train_loss / max(train_batches, 1)
                 val_loss, val_metrics = self._validate_value(val_loader)
                 brier = val_metrics["brier_score"]
@@ -1281,6 +1256,17 @@ class TransformerTrainer:
             "Stage 1 Phase 2: Fine-tuning Value Head on draft games (%d epochs, sample_weight=%.1f)...",
             draft_epochs, weight,
         )
+        optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=self.config.learning_rate,
+            weight_decay=1e-2,
+        )
+        draft_patience = min(getattr(self.config, "patience", 4), 4)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=min(draft_epochs, 20),
+            eta_min=1e-6,
+        )
         patience_counter = 0
         best_brier = float("inf")
         best_state = None
@@ -1302,7 +1288,9 @@ class TransformerTrainer:
                 )
 
                 logits = self._forward_value(x_batch, patch_batch)
-                raw_loss = F.binary_cross_entropy_with_logits(logits, y_batch)
+                eps_smooth = 0.10
+                y_smooth = y_batch * (1.0 - 2.0 * eps_smooth) + eps_smooth
+                raw_loss = F.binary_cross_entropy_with_logits(logits, y_smooth)
                 loss = weight * raw_loss
 
                 optimizer.zero_grad()
@@ -1364,6 +1352,8 @@ class TransformerTrainer:
             if auc > self.metrics.best_val_auc:
                 self.metrics.best_val_auc = auc
 
+            scheduler.step()
+
             if is_better_brier and auc_acceptable:
                 best_brier = brier
                 self.metrics.best_brier_score = brier
@@ -1373,6 +1363,7 @@ class TransformerTrainer:
 
                 best_state = {
                     "model_state": self.model.state_dict(),
+                    "model_config": model_config(self.model),
                     "epoch": epoch,
                     "val_loss": val_loss,
                     "val_auc": auc,
@@ -1387,7 +1378,7 @@ class TransformerTrainer:
                 logger.info("  [checkpoint] Saved best Stage 1 Value Head at epoch %d (Brier=%.4f, AUC=%.4f)", epoch, brier, auc)
             else:
                 patience_counter += 1
-                if patience_counter >= self.config.patience:
+                if patience_counter >= draft_patience:
                     logger.info("Stage 1 Phase 2 early stopping at epoch %d", epoch)
                     break
 
@@ -1409,6 +1400,7 @@ class TransformerTrainer:
         final_checkpoint_path = os.path.join(self.config.checkpoint_dir, "stage1_best_model.pt")
         final_state = {
             "model_state": self.model.state_dict(),
+            "model_config": model_config(self.model),
             "epoch": self.metrics.best_epoch,
             "val_auc": self.metrics.best_val_auc,
             "val_brier_score": self.metrics.best_brier_score,
@@ -1424,6 +1416,57 @@ class TransformerTrainer:
         logger.info("Stage 1 complete. Saved calibrated checkpoint to %s (T=%.4f)", final_checkpoint_path, calibrated_t)
 
         return self.metrics
+
+    @staticmethod
+    def compute_empirical_patch_log_odds(
+        x_drafts: list[torch.Tensor],
+        y_labels: list[torch.Tensor],
+        patch_ids: list[torch.Tensor] | None,
+        num_patches: int = 30,
+        num_heroes: int = 128,
+        prior_games: float = 20.0,
+    ) -> torch.Tensor:
+        """Compute empirical patch-specific win rates and convert to log-odds.
+
+        Uses Bayesian smoothing toward a 0.5 prior with prior_games pseudo-observations.
+        """
+        wins = torch.zeros(num_patches, num_heroes + 1)
+        games = torch.zeros(num_patches, num_heroes + 1)
+
+        if patch_ids is None or len(patch_ids) == 0:
+            return torch.zeros(num_patches, num_heroes + 1)
+
+        for x, y, p in zip(x_drafts, y_labels, patch_ids):
+            pid = int(p.item() if hasattr(p, "item") else p)
+            if not (0 <= pid < num_patches):
+                continue
+            y_val = float(y.item() if hasattr(y, "item") else y)
+
+            action_type = x[:, 0]
+            team = x[:, 1]
+            heroes = x[:, 2].long()
+
+            is_r_pick = (action_type == 1.0) & (team == 0.0) & (heroes >= 0)
+            is_d_pick = (action_type == 1.0) & (team == 1.0) & (heroes >= 0)
+
+            for h in heroes[is_r_pick]:
+                h_val = int(h.item())
+                if 0 <= h_val <= num_heroes:
+                    games[pid, h_val] += 1.0
+                    if y_val == 1.0:
+                        wins[pid, h_val] += 1.0
+
+            for h in heroes[is_d_pick]:
+                h_val = int(h.item())
+                if 0 <= h_val <= num_heroes:
+                    games[pid, h_val] += 1.0
+                    if y_val == 0.0:
+                        wins[pid, h_val] += 1.0
+
+        p_smooth = (wins + prior_games * 0.5) / (games + prior_games)
+        log_odds = torch.logit(p_smooth.clamp(min=1e-4, max=1.0 - 1e-4))
+        log_odds[:, 0] = 0.0
+        return log_odds
 
     def train_stage_1(
         self,
@@ -1443,7 +1486,7 @@ class TransformerTrainer:
         radiant_players = radiant_players or [[0] * 5 for _ in range(n)]
         dire_players = dire_players or [[0] * 5 for _ in range(n)]
 
-        train_indices, val_indices = self._split_train_val(n=n, patch_ids=patch_ids)
+        train_indices, val_indices = self._split_train_val(n=n, patch_ids=patch_ids, match_ids=match_ids)
 
         player_input_dim = getattr(self.model, "player_input_dim", 127)
         if player_comfort_map:
@@ -1524,17 +1567,15 @@ class TransformerTrainer:
 
         if os.path.exists(str(ckpt_path)):
             logger.info("Loading Stage 1 checkpoint from %s for Stage 2 training...", ckpt_path)
-            ckpt = torch.load(ckpt_path, weights_only=True)
+            ckpt = torch.load(ckpt_path, weights_only=True, map_location=self.device)
             self.model.load_state_dict(ckpt["model_state"], strict=False)
-            if "temperature" in ckpt:
-                self.calibrated_temperature = float(ckpt["temperature"])
-                logger.info("Loaded calibrated temperature T=%.4f from Stage 1 checkpoint", self.calibrated_temperature)
-            elif "calibrated_temperature" in ckpt:
-                self.calibrated_temperature = float(ckpt["calibrated_temperature"])
+            self.calibrated_temperature = value_temperature(ckpt)
+            logger.info("Loaded calibrated temperature T=%.4f from Stage 1 checkpoint", self.calibrated_temperature)
         else:
             logger.warning("Stage 1 checkpoint not found at %s. Proceeding with existing weights.", ckpt_path)
 
         match_net = getattr(self.model, "match_network", self.model)
+        match_net.temperature = self.calibrated_temperature
 
         # Warm-start knowledge transfer: initialize policy FiLM from trained value FiLM
         if hasattr(match_net, "joint_embedding"):
@@ -1552,8 +1593,8 @@ class TransformerTrainer:
                     "Warm-started policy FiLM (film_gamma_policy, film_beta_policy) from trained value FiLM."
                 )
 
-        # 100% freeze the critic (SetTransformerHead, project_value, film_gamma_value, film_beta_value)
-        critic_names = ("set_transformer_head", "project_value", "film_gamma_value", "film_beta_value")
+        # Both paths read the patch table. Updating it would change the frozen critic.
+        critic_names = ("set_transformer_head", "project_value", "film_gamma_value", "film_beta_value", "w_patch")
         for name, param in self.model.named_parameters():
             if any(cn in name for cn in critic_names):
                 param.requires_grad = False
@@ -1599,7 +1640,7 @@ class TransformerTrainer:
         )
 
         n = len(x_drafts)
-        train_indices, val_indices = self._split_train_val(n=n, patch_ids=patch_ids)
+        train_indices, val_indices = self._split_train_val(n=n, patch_ids=patch_ids, match_ids=match_ids)
 
         player_input_dim = getattr(self.model, "player_input_dim", 127)
         if player_comfort_map:
@@ -1785,6 +1826,7 @@ class TransformerTrainer:
 
                 best_state = {
                     "model_state": self.model.state_dict(),
+                    "model_config": model_config(self.model),
                     "epoch": epoch,
                     "val_loss": val_loss,
                     "val_auc": val_metrics["roc_auc"],
@@ -1896,7 +1938,7 @@ class TransformerTrainer:
             TrainingMetrics with full training history.
         """
         n = len(x_drafts)
-        train_indices, val_indices = self._split_train_val(n=n, patch_ids=patch_ids)
+        train_indices, val_indices = self._split_train_val(n=n, patch_ids=patch_ids, match_ids=match_ids)
 
         player_input_dim = getattr(self.model, "player_input_dim", 127)
         if player_comfort_map:
@@ -2112,6 +2154,7 @@ class TransformerTrainer:
 
                 best_state = {
                     "model_state": self.model.state_dict(),
+                    "model_config": model_config(self.model),
                     "optimizer_state": self.optimizer.state_dict(),
                     "epoch": epoch,
                     "val_loss": val_loss,
@@ -2214,8 +2257,8 @@ class TransformerTrainer:
                     batch_loss = (
                         loss
                         + entropy_loss
-                        + 0.20 * collision_loss
-                        + 1.0 * composition_loss
+                        + 0.05 * collision_loss
+                        + 0.10 * composition_loss
                     )
 
                 val_loss += batch_loss.item()
@@ -2293,6 +2336,7 @@ class TransformerTrainer:
         """
         checkpoint = {
             "model_state": self.model.state_dict(),
+            "model_config": model_config(self.model),
             "optimizer_state": self.optimizer.state_dict(),
             "temperature": self.calibrated_temperature,
             "metrics": {
@@ -2309,7 +2353,7 @@ class TransformerTrainer:
         torch.save(checkpoint, path)
         logger.info("Saved checkpoint to %s", path)
 
-    def load_checkpoint(self, path: str | Path) -> dict[str, Any]:
+    def load_checkpoint(self, path: str | Path, *, restore_optimizer: bool = True) -> dict[str, Any]:
         """Load a model checkpoint.
 
         Args:
@@ -2322,16 +2366,14 @@ class TransformerTrainer:
         if not os.path.exists(path):
             raise FileNotFoundError(f"Checkpoint not found at {path}")
 
-        checkpoint = torch.load(path, weights_only=True)
-        self.model.load_state_dict(checkpoint["model_state"])
-        self.optimizer.load_state_dict(checkpoint["optimizer_state"])
+        checkpoint = torch.load(path, weights_only=True, map_location=self.device)
+        self.model.load_state_dict(model_weights(checkpoint))
+        if restore_optimizer and "optimizer_state" in checkpoint:
+            self.optimizer.load_state_dict(checkpoint["optimizer_state"])
 
-        if "temperature" in checkpoint:
-            self.calibrated_temperature = float(checkpoint["temperature"])
-            self.metrics.calibrated_temperature = self.calibrated_temperature
-        elif "calibrated_temperature" in checkpoint:
-            self.calibrated_temperature = float(checkpoint["calibrated_temperature"])
-            self.metrics.calibrated_temperature = self.calibrated_temperature
+        self.calibrated_temperature = value_temperature(checkpoint)
+        self.metrics.calibrated_temperature = self.calibrated_temperature
+        getattr(self.model, "match_network", self.model).temperature = self.calibrated_temperature
 
         if "metrics" in checkpoint:
             m = checkpoint["metrics"]

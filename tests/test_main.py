@@ -45,7 +45,7 @@ async def test_process_match_success():
     stratz_client.fetch_match_details.assert_called_once_with("10001")
     opendota_client.fetch_match.assert_not_called()
     transformer.transform.assert_called_once_with(mock_stratz_match, source="stratz")
-    state_db.mark_completed.assert_called_once_with("10001", True)
+    state_db.mark_completed.assert_not_called()
     dataset_builder.add.assert_called_once_with(mock_processed)
 
 
@@ -84,7 +84,7 @@ async def test_process_match_opendota_fallback():
     stratz_client.fetch_match_details.assert_called_once_with("10001")
     opendota_client.fetch_match.assert_called_once_with(10001)
     transformer.transform.assert_called_once_with(mock_opendota_match, source="opendota")
-    state_db.mark_completed.assert_called_once_with("10001", False)
+    state_db.mark_completed.assert_not_called()
     dataset_builder.add.assert_called_once_with(mock_processed)
 
 
@@ -102,6 +102,7 @@ async def test_process_match_validation_fail():
         "draft": {"picksBans": []}
     }
     stratz_client.fetch_match_details.return_value = mock_stratz_match
+    opendota_client.fetch_match.return_value = None
     transformer.transform.return_value = None  # Validation/transform failed
 
     result = await _process_match(
@@ -115,9 +116,30 @@ async def test_process_match_validation_fail():
 
     assert result == "invalid"
     stratz_client.fetch_match_details.assert_called_once_with("10001")
-    opendota_client.fetch_match.assert_not_called()
+    opendota_client.fetch_match.assert_awaited_once_with(10001)
     state_db.mark_invalid.assert_called_once_with("10001")
     dataset_builder.add.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_incomplete_stratz_draft_uses_opendota_and_keeps_roles():
+    stratz = AsyncMock()
+    opendota = AsyncMock()
+    players = [{"heroId": 2, "position": "POSITION_3"}]
+    stratz.fetch_match_details.return_value = {"draft": {"picksBans": []}, "players": players}
+    opendota.fetch_match.return_value = {"match_id": 10001}
+    transformer = MagicMock()
+    processed = MagicMock()
+    transformer.transform.side_effect = [None, processed]
+    builder = MagicMock()
+
+    result = await _process_match("10001", stratz, opendota, transformer, MagicMock(), builder)
+
+    assert result == "processed"
+    opendota.fetch_match.assert_awaited_once_with(10001)
+    transformer.stratz_positions.assert_called_once_with(processed.x_tensor, players)
+    assert processed.positions is transformer.stratz_positions.return_value
+    builder.add.assert_called_once_with(processed)
 
 
 @pytest.mark.asyncio
@@ -206,7 +228,7 @@ async def test_run_discovery_pipeline_merges_new_leagues(
     manifest = tmp_path / "leagues.json"
     manifest.write_text(
         '[{"id": 19944, "name": "EPL Masters", "tier": 2, "review": true, '
-        '"start_date": "2026-05-10", "end_date": "2026-06-01"}]'
+        '"start_date": "2026-05-10", "end_date": "2026-05-28"}]'
     )
 
     config = PipelineConfig()
@@ -217,9 +239,10 @@ async def test_run_discovery_pipeline_merges_new_leagues(
     assert {entry["id"] for entry in entries} == {19944, 55555}
     new_entry = next(entry for entry in entries if entry["id"] == 55555)
     assert new_entry["review"] is False
-    # Existing entry is untouched (not re-added with review reset)
+    # Existing entries keep their approval but get refreshed match boundaries.
     existing_entry = next(entry for entry in entries if entry["id"] == 19944)
     assert existing_entry["review"] is True
+    assert existing_entry["end_date"] == "2026-06-01"
 
 
 @pytest.mark.asyncio

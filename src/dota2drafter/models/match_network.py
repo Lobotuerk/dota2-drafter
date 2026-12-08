@@ -32,37 +32,62 @@ class SinusoidalPositionalEncoding(nn.Module):
 
 
 class SetTransformerHead(nn.Module):
-    def __init__(self, d_model: int = 128, dim_feedforward: int = 256, dropout: float = 0.1) -> None:
+    def __init__(
+        self,
+        d_model: int = 128,
+        dim_feedforward: int = 256,
+        dropout: float = 0.1,
+        num_heroes: int = 128,
+    ) -> None:
         super().__init__()
         self.d_model = d_model
+        self.num_heroes = num_heroes
+
+        # Additive hero base ratings for initial grounding (anti-symmetric prior)
+        self.hero_base_rating = nn.Embedding(num_heroes + 1, 1, padding_idx=0)
+        nn.init.zeros_(self.hero_base_rating.weight)
 
         # Self-Attention Blocks (SABs) per channel
         self.sab_pick = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
         self.sab_ban = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
 
-        # Cross-Team Attention: pick2dir, dir2pick, ban2dir, dir2ban
-        self.r2d_pick = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
-        self.d2r_pick = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
-        self.r2d_ban = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
-        self.d2r_ban = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
+        # Cross-Team / Opponent Attention
+        self.cross_pick = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
+        self.cross_ban = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
 
-        # Cross-Channel Attention: picks attend to bans, bans attend to picks
+        # Cross-Channel Attention: picks attend to bans
         self.pick2ban = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
-        self.ban2pick = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
 
-        # PMA Poolers per channel
-        self.pma_r_pick = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
-        self.pma_d_pick = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
-        self.pma_r_ban = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
-        self.pma_d_ban = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
+        # Backward-compatibility alias references for existing tests and checkpoints
+        self.r2d_pick = self.cross_pick
+        self.d2r_pick = self.cross_pick
+        self.r2d_ban = self.cross_ban
+        self.d2r_ban = self.cross_ban
+        self.ban2pick = self.pick2ban
 
-        # Seeds per channel
-        self.seed_r_pick = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
-        self.seed_d_pick = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
-        self.seed_r_ban = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
-        self.seed_d_ban = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+        # PMA Poolers (shared between teams for exact anti-symmetry)
+        self.pma_pick = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
+        self.pma_ban = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True, dropout=dropout)
 
-        # Value MLP: input dim expands from 2*d_model to 4*d_model
+        # Seeds
+        self.seed_pick = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+        self.seed_ban = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+
+        # Backward-compatibility alias attributes
+        self.pma_r_pick = self.pma_pick
+        self.pma_d_pick = self.pma_pick
+        self.pma_r_ban = self.pma_ban
+        self.pma_d_ban = self.pma_ban
+        self.seed_r_pick = self.seed_pick
+        self.seed_d_pick = self.seed_pick
+        self.seed_r_ban = self.seed_ban
+        self.seed_d_ban = self.seed_ban
+
+        # Buffer for explicit empirical patch-specific log-odds
+        self.num_patches = 30
+        self.register_buffer("patch_base_logits", torch.zeros(self.num_patches, num_heroes + 1))
+
+        # Value MLP: input dim is 4*d_model
         self.value_mlp = nn.Sequential(
             nn.Linear(4 * d_model, dim_feedforward),
             nn.ReLU(),
@@ -72,51 +97,27 @@ class SetTransformerHead(nn.Module):
 
     @staticmethod
     def _extract_set(mask: torch.Tensor, embeddings: torch.Tensor, max_items: int) -> torch.Tensor:
-        """Extract dynamically-sized set into padded tensor using vectorized scatter.
-
-        Args:
-            mask: Boolean tensor of shape (batch_size, seq_len) indicating valid items.
-            embeddings: Tensor of shape (batch_size, seq_len, d_model) with embeddings.
-            max_items: Maximum number of items to pad to.
-
-        Returns:
-            Padded tensor of shape (batch_size, max_items, d_model).
-        """
+        """Extract dynamically-sized set into padded tensor using vectorized scatter."""
         batch_size = embeddings.size(0)
         seq_len = embeddings.size(1)
         d_model = embeddings.size(2)
         device = embeddings.device
 
-        # cumsum: (B, S) gives 1-based position of each valid item within its batch
-        cumsum = mask.long().cumsum(dim=-1)  # (B, S)
-        # valid positions: mask is True AND cumsum <= max_items
-        valid = mask & (cumsum <= max_items)  # (B, S)
+        cumsum = mask.long().cumsum(dim=-1)
+        valid = mask & (cumsum <= max_items)
 
-        # Scatter only valid items into the result tensor
         result = torch.zeros(batch_size, max_items, d_model, device=device)
         batch_idx = torch.arange(batch_size, device=device).unsqueeze(-1).expand(-1, seq_len)
         idx = torch.where(valid, cumsum - 1, 0)
 
-        # Only scatter where valid is True to prevent overwriting valid data
         result.index_put_(
             (batch_idx[valid], idx[valid]),
             embeddings[valid],
             accumulate=False
         )
-
         return result
 
     def _make_pad_mask(self, mask: torch.Tensor) -> torch.Tensor:
-        """Create a key_padding_mask for attention from a boolean selection mask.
-
-        Args:
-            mask: Boolean tensor of shape (batch_size, max_items) indicating valid items.
-                  True means the item is valid (not padding).
-
-        Returns:
-            key_padding_mask of shape (batch_size, max_items) where True means padding (to be ignored).
-        """
-        # Pad mask: True means ignore (padding), False means keep
         return ~mask
 
     def _get_set_pad_masks(
@@ -125,11 +126,6 @@ class SetTransformerHead(nn.Module):
         ban_mask: torch.Tensor,
         team: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        """Extract set masks and create pad masks for all 4 sets.
-
-        Returns dict with 'r_pick', 'd_pick', 'r_ban', 'd_ban' pad masks
-        of shape (batch_size, max_items) where True means padding (to be ignored).
-        """
         batch_size = action_mask.size(0)
         max_picks = 5
         max_bans = 7
@@ -139,14 +135,11 @@ class SetTransformerHead(nn.Module):
         r_ban_mask = ban_mask & (team == 0.0)
         d_ban_mask = ban_mask & (team == 1.0)
 
-        # Count valid items per set per batch
-        r_pick_count = r_pick_mask.sum(dim=-1, keepdim=True)  # (B, 1)
+        r_pick_count = r_pick_mask.sum(dim=-1, keepdim=True)
         d_pick_count = d_pick_mask.sum(dim=-1, keepdim=True)
         r_ban_count = r_ban_mask.sum(dim=-1, keepdim=True)
         d_ban_count = d_ban_mask.sum(dim=-1, keepdim=True)
 
-        # Build pad masks: True means ignore (padding)
-        # For each set, items beyond the count are padding
         r_pick_pad_mask = self._make_set_pad_mask(r_pick_mask, r_pick_count, max_picks)
         d_pick_pad_mask = self._make_set_pad_mask(d_pick_mask, d_pick_count, max_picks)
         r_ban_pad_mask = self._make_set_pad_mask(r_ban_mask, r_ban_count, max_bans)
@@ -169,140 +162,140 @@ class SetTransformerHead(nn.Module):
         count: torch.Tensor,
         max_items: int,
     ) -> torch.Tensor:
-        """Create pad mask from a valid mask and count using vectorized operations.
-
-        Args:
-            valid_mask: Boolean (batch_size, seq_len) indicating valid items.
-            count: (batch_size, 1) number of valid items per batch.
-            max_items: Maximum items per set.
-
-        Returns:
-            Boolean (batch_size, max_items) pad mask where True means padding.
-        """
         batch_size = valid_mask.size(0)
         device = valid_mask.device
-        # Cap count at max_items to avoid all-True pad masks
-        capped_count = count.clamp(max=max_items)  # (B, 1)
-        positions = torch.arange(max_items, device=device).unsqueeze(0).expand(batch_size, -1)  # (B, max_items)
-        pad_mask = positions >= capped_count  # (B, max_items)
+        capped_count = count.clamp(max=max_items)
+        positions = torch.arange(max_items, device=device).unsqueeze(0).expand(batch_size, -1)
+        pad_mask = positions >= capped_count
         return pad_mask
+
+    def _encode_team(
+        self,
+        own_picks: torch.Tensor,
+        opp_picks: torch.Tensor,
+        own_bans: torch.Tensor,
+        opp_bans: torch.Tensor,
+        own_pick_pad: torch.Tensor,
+        opp_pick_pad: torch.Tensor,
+        own_ban_pad: torch.Tensor,
+        opp_ban_pad: torch.Tensor,
+        own_pick_count: torch.Tensor,
+        opp_pick_count: torch.Tensor,
+        own_ban_count: torch.Tensor,
+        opp_ban_count: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Symmetric team encoder: encodes team picks and bans relative to opponent picks/bans."""
+        batch_size = own_picks.size(0)
+
+        # 1. Self-Attention on own picks and bans
+        p_syn, _ = self.sab_pick(own_picks, own_picks, own_picks, key_padding_mask=own_pick_pad)
+        b_syn, _ = self.sab_ban(own_bans, own_bans, own_bans, key_padding_mask=own_ban_pad)
+
+        # 2. Cross-Attention to opponent picks (matchup counters) and opponent bans
+        p_opp, _ = self.cross_pick(p_syn, opp_picks, opp_picks, key_padding_mask=opp_pick_pad)
+        p_opp = p_opp * (opp_pick_count > 0).float().unsqueeze(-1)
+
+        b_opp, _ = self.cross_ban(b_syn, opp_bans, opp_bans, key_padding_mask=opp_ban_pad)
+        has_opp_bans = (opp_ban_count > 0).float().unsqueeze(-1)
+        b_pool_input = torch.where(has_opp_bans.bool(), b_opp, b_syn)
+
+        # 3. Cross-Attention to bans (picks query bans)
+        all_bans = torch.cat([own_bans, opp_bans], dim=1)
+        all_bans_pad = torch.cat([own_ban_pad, opp_ban_pad], dim=1)
+        empty_bans = ((own_ban_count + opp_ban_count) == 0).squeeze(-1)
+        all_bans_pad_safe = all_bans_pad.clone()
+        all_bans_pad_safe[empty_bans, 0] = False
+
+        p_out, _ = self.pick2ban(p_opp, all_bans, all_bans, key_padding_mask=all_bans_pad_safe)
+        has_any_bans = ((own_ban_count + opp_ban_count) > 0).float().unsqueeze(-1)
+        p_out = torch.where(has_any_bans.bool(), p_out, p_opp)
+
+        # 4. PMA Pooling for picks
+        seed_p = self.seed_pick.expand(batch_size, -1, -1)
+        v_p, _ = self.pma_pick(seed_p, p_out, p_out, key_padding_mask=own_pick_pad)
+        v_p = v_p * (own_pick_count > 0).float().unsqueeze(-1)
+        v_p = v_p.squeeze(1)
+
+        # 5. PMA Pooling for bans
+        seed_b = self.seed_ban.expand(batch_size, -1, -1)
+        v_b, _ = self.pma_ban(seed_b, b_pool_input, b_pool_input, key_padding_mask=own_ban_pad)
+        v_b = v_b * (own_ban_count > 0).float().unsqueeze(-1)
+        v_b = v_b.squeeze(1)
+
+        return v_p, v_b
 
     def forward(
         self,
         hero_embeddings: torch.Tensor,
         x_draft: torch.Tensor,
+        patch_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch_size = x_draft.size(0)
 
-        # --- Step 1: Extract masks ---
-        # Column 0: action_mask (1.0=pick, 0.0=ban)
-        # Column 1: team (0.0=Radiant, 1.0=Dire)
-        # Column 2: hero_idx (1-based, -1.0 for padding)
-        action_mask = (x_draft[:, :, 0] == 1.0) & (x_draft[:, :, 2] >= 0.0)  # Fix 2: filter unpadded hero tokens
+        action_mask = (x_draft[:, :, 0] == 1.0) & (x_draft[:, :, 2] >= 0.0)
         ban_mask = (x_draft[:, :, 0] == 0.0) & (x_draft[:, :, 2] >= 0.0)
-        team = x_draft[:, :, 1]  # (B, seq_len)
+        team = x_draft[:, :, 1]
 
-        # Get pad masks for all sets
         set_masks = self._get_set_pad_masks(action_mask, ban_mask, team)
         r_pick_valid = set_masks["r_pick_valid"]
         d_pick_valid = set_masks["d_pick_valid"]
         r_ban_valid = set_masks["r_ban_valid"]
         d_ban_valid = set_masks["d_ban_valid"]
 
-        # Extract 4 sets using vectorized scatter
         rp_embeds = self._extract_set(r_pick_valid, hero_embeddings, max_items=5)
         dp_embeds = self._extract_set(d_pick_valid, hero_embeddings, max_items=5)
         rb_embeds = self._extract_set(r_ban_valid, hero_embeddings, max_items=7)
         db_embeds = self._extract_set(d_ban_valid, hero_embeddings, max_items=7)
 
-        # Build pad masks for attention layers
-        rp_pad_mask = set_masks["r_pick"]  # (B, 5) True=padding
-        dp_pad_mask = set_masks["d_pick"]
-        rb_pad_mask = set_masks["r_ban"]  # (B, 7) True=padding
-        db_pad_mask = set_masks["d_ban"]
-
-        # Expand pad masks for cross-attention (need to match key dimension)
-        # For cross-team attention, the key padding mask should match the key set size
-        # For cross-channel, the key padding mask should match the concatenated set size
-        all_bans_pad_mask = torch.cat([rb_pad_mask, db_pad_mask], dim=-1)  # (B, 14)
-        all_picks_pad_mask = torch.cat([rp_pad_mask, dp_pad_mask], dim=-1)  # (B, 10)
-
-        # Handle empty sets: if a batch has no items in a set, the pad mask
-        # will be all True. We need to ensure at least one position is valid
-        # to prevent NaN in softmax normalization.
         def _safe_pad_mask(pad_mask: torch.Tensor) -> torch.Tensor:
-            """Ensure at least one position is valid per batch to prevent NaN."""
-            empty = pad_mask.all(dim=-1, keepdim=True)  # (B, 1) True=all padding
+            empty = pad_mask.all(dim=-1, keepdim=True)
             safe_pad_mask = pad_mask.clone()
-            # For batches where all items are padding, set first position to valid
             safe_pad_mask[empty.squeeze(-1), 0] = False
             return safe_pad_mask
 
-        rp_pad_mask = _safe_pad_mask(set_masks["r_pick"])
-        dp_pad_mask = _safe_pad_mask(set_masks["d_pick"])
-        rb_pad_mask = _safe_pad_mask(set_masks["r_ban"])
-        db_pad_mask = _safe_pad_mask(set_masks["d_ban"])
-        all_bans_pad_mask = torch.cat([rb_pad_mask, db_pad_mask], dim=-1)
-        all_picks_pad_mask = torch.cat([rp_pad_mask, dp_pad_mask], dim=-1)
+        rp_pad = _safe_pad_mask(set_masks["r_pick"])
+        dp_pad = _safe_pad_mask(set_masks["d_pick"])
+        rb_pad = _safe_pad_mask(set_masks["r_ban"])
+        db_pad = _safe_pad_mask(set_masks["d_ban"])
 
-        # Expand seeds to batch dimension
-        seed_rp = self.seed_r_pick.expand(batch_size, 1, self.d_model)
-        seed_dp = self.seed_d_pick.expand(batch_size, 1, self.d_model)
-        seed_rb = self.seed_r_ban.expand(batch_size, 1, self.d_model)
-        seed_db = self.seed_d_ban.expand(batch_size, 1, self.d_model)
-
-        # --- Step 2: Self-Attention on each set ---
-        rp_syn, _ = self.sab_pick(rp_embeds, rp_embeds, rp_embeds, key_padding_mask=rp_pad_mask)
-        dp_syn, _ = self.sab_pick(dp_embeds, dp_embeds, dp_embeds, key_padding_mask=dp_pad_mask)
-        rb_syn, _ = self.sab_ban(rb_embeds, rb_embeds, rb_embeds, key_padding_mask=rb_pad_mask)
-        db_syn, _ = self.sab_ban(db_embeds, db_embeds, db_embeds, key_padding_mask=db_pad_mask)
-
-        # --- Step 3: Cross-Team Attention ---
-        # r2d_pick: Radiant picks attend to Dire picks
-        rp_cross, _ = self.r2d_pick(rp_syn, dp_syn, dp_syn, key_padding_mask=dp_pad_mask)
-        # d2r_pick: Dire picks attend to Radiant picks
-        dp_cross, _ = self.d2r_pick(dp_syn, rp_syn, rp_syn, key_padding_mask=rp_pad_mask)
-        # r2d_ban: Radiant bans attend to Dire bans
-        rb_cross, _ = self.r2d_ban(rb_syn, db_syn, db_syn, key_padding_mask=db_pad_mask)
-        # d2r_ban: Dire bans attend to Radiant bans
-        db_cross, _ = self.d2r_ban(db_syn, rb_syn, rb_syn, key_padding_mask=rb_pad_mask)
-
-        # --- Step 4: Cross-Channel Attention ---
-        # Concatenate cross-attention outputs for cross-channel queries
-        all_bans = torch.cat([rb_cross, db_cross], dim=1)  # (B, 14, d_model)
-        all_picks = torch.cat([rp_cross, dp_cross], dim=1)  # (B, 10, d_model)
-        # picks query all bans, bans query all picks
-        rp_out, _ = self.pick2ban(rp_cross, all_bans, all_bans, key_padding_mask=all_bans_pad_mask)
-        dp_out, _ = self.pick2ban(dp_cross, all_bans, all_bans, key_padding_mask=all_bans_pad_mask)
-        rb_out, _ = self.ban2pick(rb_cross, all_picks, all_picks, key_padding_mask=all_picks_pad_mask)
-        db_out, _ = self.ban2pick(db_cross, all_picks, all_picks, key_padding_mask=all_picks_pad_mask)
-
-        # --- Step 5: PMA Pooling ---
-        v_rp, _ = self.pma_r_pick(seed_rp, rp_out, rp_out, key_padding_mask=rp_pad_mask)
-        v_dp, _ = self.pma_d_pick(seed_dp, dp_out, dp_out, key_padding_mask=dp_pad_mask)
-        v_rb, _ = self.pma_r_ban(seed_rb, rb_out, rb_out, key_padding_mask=rb_pad_mask)
-        v_db, _ = self.pma_d_ban(seed_db, db_out, db_out, key_padding_mask=db_pad_mask)
-
-        # Empty-set masking: zero out pooled outputs for batches with no valid items
-        # Use explicit unsqueeze for correct broadcasting (B,1) -> (B,1,1)
-        r_pick_count = r_pick_valid.sum(dim=-1, keepdim=True).float()  # (B, 1)
+        r_pick_count = r_pick_valid.sum(dim=-1, keepdim=True).float()
         d_pick_count = d_pick_valid.sum(dim=-1, keepdim=True).float()
         r_ban_count = r_ban_valid.sum(dim=-1, keepdim=True).float()
         d_ban_count = d_ban_valid.sum(dim=-1, keepdim=True).float()
-        v_rp = v_rp * (r_pick_count > 0).float().unsqueeze(-1)
-        v_dp = v_dp * (d_pick_count > 0).float().unsqueeze(-1)
-        v_rb = v_rb * (r_ban_count > 0).float().unsqueeze(-1)
-        v_db = v_db * (d_ban_count > 0).float().unsqueeze(-1)
 
-        v_rp = v_rp.squeeze(1)  # (B, d_model)
-        v_dp = v_dp.squeeze(1)
-        v_rb = v_rb.squeeze(1)
-        v_db = v_db.squeeze(1)
+        # Symmetric evaluation: encode Radiant and Dire using identical shared weights
+        v_rp, v_rb = self._encode_team(
+            rp_embeds, dp_embeds, rb_embeds, db_embeds,
+            rp_pad, dp_pad, rb_pad, db_pad,
+            r_pick_count, d_pick_count, r_ban_count, d_ban_count,
+        )
+        v_dp, v_db = self._encode_team(
+            dp_embeds, rp_embeds, db_embeds, rb_embeds,
+            dp_pad, rp_pad, db_pad, rb_pad,
+            d_pick_count, r_pick_count, d_ban_count, r_ban_count,
+        )
 
-        # --- Step 6: Value MLP ---
-        concat = torch.cat([v_rp, v_dp, v_rb, v_db], dim=-1)  # (B, 4*d_model)
-        logits = self.value_mlp(concat).squeeze(-1)  # (B,)
+        u_r = torch.cat([v_rp, v_dp, v_rb, v_db], dim=-1)
+        u_d = torch.cat([v_dp, v_rp, v_db, v_rb], dim=-1)
 
+        # Anti-Symmetric Zero-Sum Value: V(R, D) = phi(u_R) - phi(u_D) = -V(D, R)
+        neural_logit = (self.value_mlp(u_r) - self.value_mlp(u_d)).squeeze(-1)
+
+        # Additive hero base rating grounding: sum(base_r) - sum(base_d)
+        hero_indices = x_draft[:, :, 2].clamp(min=0, max=self.num_heroes).long()
+        ratings = self.hero_base_rating(hero_indices).squeeze(-1)  # (B, S)
+
+        r_base = (ratings * r_pick_valid.float()).sum(dim=-1)
+        d_base = (ratings * d_pick_valid.float()).sum(dim=-1)
+        base_logit = r_base - d_base
+
+        raw_logits = base_logit + neural_logit
+
+        # Soft logit bounding to realistic competitive draft limits [-C, +C] (C=1.25)
+        # Caps draft win rates to [0.22, 0.78], preserving anti-symmetry and
+        # preventing catastrophic log-loss spikes on single noisy match outcomes.
+        c = 1.25
+        logits = c * torch.tanh(raw_logits / c)
         return logits
 
 
@@ -460,6 +453,8 @@ class SlotAttentionMLMProjection(nn.Module):
         self.sharpness_lambda = sharpness_lambda
 
         self.w_policy = nn.Linear(d_model, d_model)
+        self.w_policy_pick = self.w_policy  # Backward-compatibility alias
+        self.w_policy_ban = self.w_policy   # Backward-compatibility alias
         self.attn_dropout = nn.Dropout(p=dropout)
 
         # Self-Supervised Role Predictor Head (d_model -> 5 roles)
@@ -480,6 +475,7 @@ class SlotAttentionMLMProjection(nn.Module):
         decoder_output: torch.Tensor,
         x_draft: torch.Tensor,
         patch_ids: torch.Tensor | None = None,
+        player_pref_vectors: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch_size, seq_len, _ = x_draft.shape
         device = x_draft.device
@@ -542,10 +538,6 @@ class SlotAttentionMLMProjection(nn.Module):
         self._entropy_loss = self.sharpness_lambda * role_entropy
 
         # 5. Candidate Gating & Logits
-        # bmm calculation:
-        # unfilled_weight: [batch_size, seq_len, 5]
-        # hero_role_probs: [batch_size, num_heroes + 1, 5]
-        # bmm(unfilled_weight, hero_role_probs.transpose(1, 2)) -> [batch_size, seq_len, num_heroes + 1]
         g = torch.bmm(unfilled_weight, hero_role_probs.transpose(1, 2))
 
         norm_w_policy = F.normalize(self.w_policy(decoder_output), p=2, dim=-1)
@@ -554,9 +546,33 @@ class SlotAttentionMLMProjection(nn.Module):
         tau = torch.clamp(self.tau, min=0.1, max=4.0)
         base_logits = tau * cos_sim_policy
 
-        eps = 1e-6
-        gate_impact = 3.0 * torch.log(g + eps)
-        logits = base_logits + gate_impact
+        # Bounded soft gating (capped in [0.1, 1.0], and only applied to pick steps)
+        # Prevents gate_impact from dropping to -40 and destroying policy logits
+        is_pick_step = (x_draft[:, :, 0] == 1.0)
+        gate_impact = torch.log(torch.clamp(g, min=0.1, max=1.0))
+        gate_impact = torch.where(is_pick_step.unsqueeze(-1), gate_impact, torch.zeros_like(gate_impact))
+
+        # Legality Mask: heroes drafted (picked or banned) at past steps (< t) cannot be chosen at step t
+        hero_ids = x_draft[:, :, 2].long()
+        valid_hero = (hero_ids >= 1) & (hero_ids <= self.num_heroes)
+        is_past = step_indices.unsqueeze(0) < step_indices.unsqueeze(1)  # (S, S) where [t, s] is True if s < t
+
+        legal_mask = torch.zeros(batch_size, seq_len, self.num_heroes + 1, device=device)
+        legal_mask[:, :, 0] = -1e9  # Hero 0 (padding sentinel) is always illegal
+
+        clamped_heroes = hero_ids.clamp(min=0, max=self.num_heroes)
+        past_valid = is_past.unsqueeze(0) & valid_hero.unsqueeze(1)  # (B, S, S)
+        if past_valid.any():
+            b_idx = torch.arange(batch_size, device=device).view(-1, 1, 1).expand(-1, seq_len, seq_len)
+            t_idx = torch.arange(seq_len, device=device).view(1, -1, 1).expand(batch_size, -1, seq_len)
+            h_to_mask = clamped_heroes.unsqueeze(1).expand(-1, seq_len, -1)
+            legal_mask.index_put_(
+                (b_idx[past_valid], t_idx[past_valid], h_to_mask[past_valid]),
+                torch.tensor(-1e9, device=device),
+                accumulate=False,
+            )
+
+        logits = base_logits + gate_impact + legal_mask
 
         return logits
 
@@ -603,6 +619,7 @@ class HierarchicalTransformer(nn.Module):
             d_model=d_model,
             dim_feedforward=dim_feedforward,
             dropout=dropout,
+            num_heroes=num_heroes,
         )
 
         self.mlm_head = SlotAttentionMLMProjection(
@@ -636,10 +653,8 @@ class HierarchicalTransformer(nn.Module):
         seq_len = z.size(1)
         causal_mask = torch.triu(torch.ones(seq_len, seq_len, device=z.device), diagonal=1).bool()
 
-        pad_mask = (x_draft[:, :, 2] == -1.0).to(tgt.device)
-
-        if pad_mask.all():
-            pad_mask[0, :] = False
+        pad_mask = shifted_x_draft[:, :, 2] == -1.0
+        pad_mask[:, 0] = False  # The beginning-of-draft token is always visible.
 
         decoder_output = self.transformer_decoder(
             tgt=tgt,
@@ -648,7 +663,7 @@ class HierarchicalTransformer(nn.Module):
             tgt_key_padding_mask=pad_mask,
         )
 
-        mlm_logits = self.mlm_head(decoder_output, x_draft, patch_ids)
+        mlm_logits = self.mlm_head(decoder_output, x_draft, patch_ids, player_pref_vectors)
 
         # --- Self-Supervised Composition & Collision Loss Computation ---
         hero_role_probs = self.mlm_head.hero_role_probs  # (B, K+1, 5)
@@ -711,11 +726,11 @@ class HierarchicalTransformer(nn.Module):
         critic_trainable = any(p.requires_grad for p in self.set_transformer_head.parameters())
         if critic_trainable:
             pure_hero_embeds = self.joint_embedding.get_pure_hero_embeddings(hero_indices, patch_ids, for_value=True)
-            logits = self.set_transformer_head(pure_hero_embeds, x_draft)
+            logits = self.set_transformer_head(pure_hero_embeds, x_draft, patch_ids=patch_ids)
         else:
             with torch.no_grad():
                 pure_hero_embeds = self.joint_embedding.get_pure_hero_embeddings(hero_indices, patch_ids, for_value=True)
-                logits = self.set_transformer_head(pure_hero_embeds, x_draft)
+                logits = self.set_transformer_head(pure_hero_embeds, x_draft, patch_ids=patch_ids)
 
         return logits, mlm_logits
 
@@ -726,7 +741,7 @@ class HierarchicalTransformer(nn.Module):
         patch_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         logits, _ = self.forward(x_draft, player_pref_vectors, patch_ids=patch_ids)
-        return torch.sigmoid(logits)
+        return torch.sigmoid(logits / getattr(self, "temperature", 1.0))
 
     def get_collision_loss(self) -> torch.Tensor:
         loss = self._collision_loss.clone()
@@ -793,7 +808,11 @@ class MatchNetwork(nn.Module):
         patch_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         logits, _ = self.forward(x_draft, player_comfort, patch_ids=patch_ids)
-        return torch.sigmoid(logits)
+        return torch.sigmoid(logits / self.value_temperature)
+
+    @property
+    def value_temperature(self) -> float:
+        return getattr(self.match_network, "temperature", 1.0)
 
     def get_entropy_loss(self) -> torch.Tensor:
         return self.match_network.mlm_head.get_entropy_loss()

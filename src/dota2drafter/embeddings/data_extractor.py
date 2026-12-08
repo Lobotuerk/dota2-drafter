@@ -12,6 +12,8 @@ import numpy as np
 import torch
 from torch_geometric.data import Data
 
+from dota2drafter.dataset.holdout import holdout_rows, match_count, select_batch_rows, training_pub_rows
+
 logger = logging.getLogger(__name__)
 
 # Edge type constants for multi-relational graph
@@ -68,6 +70,8 @@ class DataExtractor:
         data_dir: str | Path,
         include_pubs: bool = True,
         pub_data_dir: str | Path | None = None,
+        *,
+        training_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Load .pt match batch files from the data directory.
 
@@ -112,7 +116,24 @@ class DataExtractor:
             len(draft_files),
             len(pub_files),
         )
-        return batches
+        if not training_only:
+            return batches
+
+        drafts = batches[:len(draft_files)]
+        held_out, cutoff = holdout_rows(drafts)
+        training = []
+        offset = 0
+        for batch in drafts:
+            size = match_count(batch)
+            rows = [i for i in range(size) if offset + i not in held_out]
+            if rows:
+                training.append(select_batch_rows(batch, rows))
+            offset += size
+        for batch in batches[len(draft_files):]:
+            rows = training_pub_rows(batch, cutoff)
+            if rows:
+                training.append(select_batch_rows(batch, rows))
+        return training
 
     def extract_skip_gram_pairs(
         self,

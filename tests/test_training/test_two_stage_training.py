@@ -1024,6 +1024,24 @@ def test_player_comfort_dataset_point_in_time_lookup():
     assert torch.all(c_fallback[1, c_dim // 2 :] == 0.5)
 
 
+def test_self_normalized_weighted_mlm_loss():
+    """Verify that scaling all weights by a constant factor does not change loss magnitude."""
+    from dota2drafter.training.transformer_trainer import TransformerTrainer
 
+    batch_size = 2
+    seq_len = 24
+    num_classes = 128
 
+    mlm_logits = torch.randn(batch_size, seq_len, num_classes)
+    ntp_labels = torch.randint(1, num_classes, (batch_size, seq_len))
+    # Add some padding
+    ntp_labels[:, 10:] = -1
 
+    weights_base = torch.rand(batch_size, seq_len) + 0.1
+    weights_scaled = weights_base * 10.0  # Simulated tau decay scaling weights up 10x
+
+    loss_base = TransformerTrainer._compute_weighted_mlm_loss(mlm_logits, ntp_labels, weights_base)
+    loss_scaled = TransformerTrainer._compute_weighted_mlm_loss(mlm_logits, ntp_labels, weights_scaled)
+
+    # Self-normalized loss should be invariant to global weight scaling
+    assert torch.isclose(loss_base, loss_scaled, atol=1e-5), f"Loss changed: {loss_base} vs {loss_scaled}"

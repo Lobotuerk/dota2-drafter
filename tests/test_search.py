@@ -248,7 +248,7 @@ def test_mcts_agent_genmove():
     """Verify genmove returns a DraftMove and advances state."""
     mock_model = MagicMock()
     mock_model.predict_proba.side_effect = lambda x, c: torch.full((x.shape[0],), 0.55)
-    mock_model.forward.side_effect = lambda x, c: torch.full((x.shape[0],), 0.5)
+    mock_model.side_effect = lambda x, c: (torch.zeros(len(x)), torch.zeros(len(x), 24, 121))
 
     comfort_matrix = torch.zeros(10, 64)
     agent = Dota2DraftAgent(
@@ -256,15 +256,13 @@ def test_mcts_agent_genmove():
         comfort_matrix=comfort_matrix,
         active_team=0,
         max_iterations=10,
-        max_seconds=0.1,
+        max_seconds=1.0,
     )
 
     initial_count = len(agent.state.actions)
     best_move = agent.genmove()
-    assert best_move is None or isinstance(best_move, DraftMove)
-
-    if best_move is not None:
-        assert len(agent.state.actions) == initial_count + 1
+    assert isinstance(best_move, DraftMove)
+    assert len(agent.state.actions) == initial_count + 1
 
 
 def test_draft_state_evaluate_and_prune_moves_perspectives_and_caching():
@@ -429,7 +427,7 @@ def test_mcts_agent_update_state_fallback(caplog):
     original_agent_id = id(agent.agent)
 
     # Make a move that is definitely not in the un-grown/empty root's children
-    unexplored_move = DraftMove(hero_id=99, is_pick=True, team=0, step_index=0)
+    unexplored_move = DraftMove(hero_id=99, is_pick=False, team=1, step_index=0)
 
     import logging
     with caplog.at_level(logging.WARNING):
@@ -465,7 +463,7 @@ def test_mcts_agent_params_propagation():
     assert agent.agent.num_search_threads == 2
 
     # Trigger cold-start path
-    unexplored_move = DraftMove(hero_id=99, is_pick=True, team=0, step_index=0)
+    unexplored_move = DraftMove(hero_id=99, is_pick=False, team=1, step_index=0)
     original_agent_id = id(agent.agent)
     agent.update_state(unexplored_move)
 

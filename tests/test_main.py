@@ -45,7 +45,7 @@ async def test_process_match_success():
     stratz_client.fetch_match_details.assert_called_once_with("10001")
     opendota_client.fetch_match.assert_not_called()
     transformer.transform.assert_called_once_with(mock_stratz_match, source="stratz")
-    state_db.mark_completed.assert_called_once_with("10001", True)
+    state_db.mark_completed.assert_not_called()
     dataset_builder.add.assert_called_once_with(mock_processed)
 
 
@@ -84,7 +84,7 @@ async def test_process_match_opendota_fallback():
     stratz_client.fetch_match_details.assert_called_once_with("10001")
     opendota_client.fetch_match.assert_called_once_with(10001)
     transformer.transform.assert_called_once_with(mock_opendota_match, source="opendota")
-    state_db.mark_completed.assert_called_once_with("10001", False)
+    state_db.mark_completed.assert_not_called()
     dataset_builder.add.assert_called_once_with(mock_processed)
 
 
@@ -143,6 +143,7 @@ async def test_run_match_gather_pipeline_hero_fallback(
     mock_stratz_client.close = AsyncMock()
 
     mock_opendota_client = mock_opendota_client_cls.return_value
+    mock_opendota_client.close = AsyncMock()
     mock_opendota_client.fetch_heroes = AsyncMock(side_effect=Exception("OpenDota 429 Limit"))
 
     mock_state_db = mock_state_db_cls.return_value
@@ -190,6 +191,7 @@ async def test_run_discovery_pipeline_merges_new_leagues(
     mock_stratz_client.close = AsyncMock()
 
     mock_opendota_client = mock_opendota_client_cls.return_value
+    mock_opendota_client.close = AsyncMock()
     mock_opendota_client.fetch_heroes = AsyncMock(return_value=[
         {"id": 1, "name": "npc_dota_hero_antimage", "playable": True},
     ])

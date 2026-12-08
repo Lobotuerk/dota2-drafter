@@ -65,7 +65,7 @@ class LeagueMapper:
         self._config = config
         self._semaphore = asyncio.Semaphore(concurrency.max_connections_per_host)
 
-    async def discover_leagues(self) -> list[dict[str, Any]]:
+    async def discover_leagues(self, since_timestamp: int | None = None) -> list[dict[str, Any]]:
         """Discover all leagues having a match on/after cutoff_date.
 
         Each returned dict carries ``id``, ``name``, ``tier``, ``start_date``
@@ -76,6 +76,8 @@ class LeagueMapper:
             self._config.cutoff_date,
         )
         cutoff_timestamp = int(datetime.fromisoformat(self._config.cutoff_date).timestamp())
+        if since_timestamp is not None:
+            cutoff_timestamp = max(cutoff_timestamp, since_timestamp)
 
         observations: dict[str, _LeagueObservation] = {}
         less_than_match_id = None
@@ -106,6 +108,7 @@ class LeagueMapper:
                 await asyncio.sleep(0.5)  # rate limiting polite sleep
         except Exception as e:
             logger.warning("Failed to discover leagues from OpenDota pro matches: %s", e)
+            raise
 
         api_tiers = await self._fetch_api_tiers()
 

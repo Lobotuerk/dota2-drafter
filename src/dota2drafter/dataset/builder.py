@@ -58,13 +58,15 @@ class DatasetBuilder:
         if self._buffer:
             self._flush()
 
-    def saved_match_results(self) -> list[tuple[str, bool]]:
+    def saved_match_results(self, *, strict: bool = False) -> list[tuple[str, bool]]:
         """Read matches whose files may have been committed before their database updates."""
         results = {}
         for path in sorted(self._output_dir.glob(f"{self._prefix}*.pt")):
             try:
                 batch = torch.load(path, weights_only=True, map_location="cpu")
             except (OSError, RuntimeError, EOFError, UnpicklingError) as exc:
+                if strict:
+                    raise RuntimeError(f"Cannot reconcile matches: unreadable batch {path}") from exc
                 logger.warning("Ignoring unreadable batch %s during recovery: %s", path, exc)
                 continue
             results.update(

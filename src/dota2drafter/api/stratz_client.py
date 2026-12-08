@@ -264,8 +264,9 @@ class StratzClient:
         skip = 0
         while len(matches) < limit:
             take = min(limit - len(matches), 100)
-            request_params = {"take": take, "skip": skip, "isParsed": True,
-                              "startDateTime": cutoff_timestamp}
+            # Match discovery only needs match IDs. Requiring parsed matches here
+            # silently drops league games whose replays STRATZ has not processed.
+            request_params = {"take": take, "skip": skip, "startDateTime": cutoff_timestamp}
             data = await self._graphql(
                 MATCHES_BY_LEAGUE_QUERY, {"leagueId": league_id_int, "request": request_params},
             )

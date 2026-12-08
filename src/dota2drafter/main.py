@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from rich.console import Console
@@ -66,7 +68,6 @@ async def _process_match(
         if radiant_win is None:
             radiant_win = match_data.get("radiant_win")
 
-        state_db.mark_completed(match_id, radiant_win)
         dataset_builder.add(processed)
 
         return "processed"
@@ -133,7 +134,7 @@ async def _build_hero_index(
     return hero_indexer
 
 
-async def run_discovery_pipeline(config: PipelineConfig) -> None:
+async def run_discovery_pipeline(config: PipelineConfig, *, full_refresh: bool = False) -> None:
     """Discover leagues and merge new entries into the reviewable manifest."""
     console.rule("[bold blue]Dota 2 Draft Discovery Pipeline[/bold blue]")
 
@@ -147,7 +148,17 @@ async def run_discovery_pipeline(config: PipelineConfig) -> None:
         league_mapper = LeagueMapper(
             opendota_client, config, config.concurrency, stratz_client
         )
-        discovered = await league_mapper.discover_leagues()
+        checkpoint = Path(config.output.directory) / '.league_discovery.json'
+        since = None
+        if not full_refresh and checkpoint.exists() and manifest_path(config.output.directory).exists():
+            try:
+                previous = json.loads(checkpoint.read_text(encoding='utf-8'))
+                if previous['cutoff'] == config.cutoff_date:
+                    since = int(previous['completed_at'] - 7 * 86400)
+            except (ValueError, KeyError, OSError, TypeError):
+                logger.warning('Ignoring invalid league discovery checkpoint')
+        started = time.time()
+        discovered = await league_mapper.discover_leagues(since)
         console.print(f"  [green]OK[/green] Discovered {len(discovered)} leagues")
 
         # Merge newly discovered leagues into the human-reviewable manifest.
@@ -176,11 +187,14 @@ async def run_discovery_pipeline(config: PipelineConfig) -> None:
             console.print(f"  Added {len(new_entries)} new leagues to {manifest_file}")
         else:
             console.print("  No new leagues to add to the manifest")
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint.write_text(json.dumps({'cutoff': config.cutoff_date, 'completed_at': started}), encoding='utf-8')
     finally:
         await stratz_client.close()
+        await opendota_client.close()
 
 
-async def run_match_gather_pipeline(config: PipelineConfig) -> None:
+async def run_match_gather_pipeline(config: PipelineConfig, *, full_refresh: bool = False) -> None:
     """Gather matches for approved leagues and build the dataset batches."""
     console.rule("[bold blue]Dota 2 Draft Match Gather Pipeline[/bold blue]")
 
@@ -192,7 +206,11 @@ async def run_match_gather_pipeline(config: PipelineConfig) -> None:
         hero_indexer = await _build_hero_index(opendota_client, stratz_client)
         validator = DraftValidator()
         transformer = TensorTransformer(hero_indexer, validator)
-        dataset_builder = DatasetBuilder(config.output)
+        dataset_builder = DatasetBuilder(config.output, on_commit=state_db.mark_completed_batch)
+        saved = dataset_builder.saved_match_results(strict=True)
+        state_db.mark_completed_batch(saved)
+        recovered = state_db.requeue_unsaved({match_id for match_id, _ in saved})
+        console.print(f"  Requeued {recovered} completed matches missing from saved batches")
 
         # Load only the leagues approved for inclusion.
         approved = approved_entries(
@@ -201,17 +219,28 @@ async def run_match_gather_pipeline(config: PipelineConfig) -> None:
 
         if approved:
             # Register approved leagues so match references stay consistent in state.db
-            for league in approved:
-                state_db.insert_league(
-                    str(league["id"]), league.get("name", ""), league.get("tier", 2)
-                )
+            state_db.insert_leagues(approved)
 
             # Step 2: Match discovery
             console.print("\n[bold yellow]Step 2/3:[/bold yellow] Discovering matches...")
             match_finder = MatchFinder(
                 stratz_client, opendota_client, state_db, config, config.concurrency
             )
-            total_new = await match_finder.find_all_matches(approved)
+            cache = state_db.cached_discoveries(config.cutoff_date)
+            now = time.time()
+            today = datetime.now(timezone.utc).date()
+            def due(league):
+                if full_refresh or str(league['id']) not in cache:
+                    return True
+                try:
+                    ended = datetime.fromisoformat(league.get('end_date') or '').date() < today - timedelta(days=7)
+                except (ValueError, TypeError):
+                    ended = False
+                interval = 30 * 86400 if ended else 86400
+                return now - cache[str(league['id'])] >= interval
+            selected = [league for league in approved if due(league)]
+            console.print(f"  Refreshing {len(selected)} leagues; {len(approved) - len(selected)} cached")
+            total_new = await match_finder.find_all_matches(selected)
             console.print(f"  [green]OK[/green] Registered {total_new} new matches")
         else:
             console.print(
@@ -242,6 +271,7 @@ async def run_match_gather_pipeline(config: PipelineConfig) -> None:
         console.print(f"  Output:     {ds_stats['output_dir']}")
     finally:
         await stratz_client.close()
+        await opendota_client.close()
 
 
 async def _process_pending_matches(
@@ -272,6 +302,9 @@ async def _process_pending_matches(
         ]
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        # Persist each fetched batch before looking up pending rows again.
+        dataset_builder.flush()
 
         for result in results:
             if isinstance(result, Exception):

@@ -10,6 +10,8 @@ import torch
 
 from dota2drafter.processor.draft_validator import DraftValidator
 from dota2drafter.processor.hero_indexer import HeroIndexer
+from dota2drafter.processor.patch_catalog import get_patch_id
+from dota2drafter.processor.positions import positions_for_draft
 
 logger = logging.getLogger(__name__)
 
@@ -27,45 +29,9 @@ class ProcessedMatch:
     radiant_heroes: list[int] = field(default_factory=list)
     dire_heroes: list[int] = field(default_factory=list)
     player_comfort: torch.Tensor | None = None  # (B, 10, C) - optional comfort tensor
+    positions: torch.Tensor | None = None
 
 
-
-PATCH_DATES = [
-    (1722384000, 0),  # 7.37 - 2024-07-31
-    (1723593600, 1),  # 7.37b - 2024-08-14
-    (1724803200, 2),  # 7.37c - 2024-08-28
-    (1727740800, 3),  # 7.37d - 2024-10-01
-    (1731974400, 4),  # 7.37e - 2024-11-19
-    (1739923200, 5),  # 7.38 - 2025-02-19
-    (1741132800, 6),  # 7.38b - 2025-03-05
-    (1743033600, 7),  # 7.38c - 2025-03-27
-    (1747872000, 8),  # 7.39 - 2025-05-21
-    (1748563200, 9),  # 7.39b - 2025-05-29
-    (1750809600, 10), # 7.39c - 2025-06-24
-    (1754438400, 11), # 7.39d - 2025-08-05
-    (1759363200, 12), # 7.39e - 2025-10-02
-    (1765756800, 13), # 7.40 - 2025-12-15
-    (1766448000, 14), # 7.40b - 2025-12-23
-    (1768953600, 15), # 7.40c - 2026-01-21
-    (1774310400, 16), # 7.41 - 2026-03-24
-    (1774656000, 17), # 7.41a - 2026-03-28
-    (1775520000, 18), # 7.41b - 2026-04-07
-    (1778025600, 19), # 7.41c - 2026-05-06
-    (1780531200, 20), # 7.41d - 2026-06-04
-    (1785369600, 21), # 7.41e - 2026-07-30
-    (1789430400, 22), # 7.41f - 2026-09-15
-]
-
-def get_patch_id(timestamp: int | None) -> int:
-    """Return the patch ID based on the Unix timestamp. Default to latest if unknown."""
-    if not timestamp:
-        return PATCH_DATES[-1][1]
-    
-    # Iterate backwards to find the first patch date before the timestamp
-    for ts, pid in reversed(PATCH_DATES):
-        if timestamp >= ts:
-            return pid
-    return PATCH_DATES[0][1]
 
 class TensorTransformer:
     """Converts raw draft data into PyTorch tensors."""
@@ -129,6 +95,7 @@ class TensorTransformer:
             dire_players=dire_players,
             radiant_heroes=radiant_heroes,
             dire_heroes=dire_heroes,
+            positions=positions_for_draft(x_tensor, match_data.get("players"), self._hero_indexer.get_mapping()),
         )
 
     def transform_opendota(self, match_data: dict[str, Any]) -> ProcessedMatch | None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime
 from typing import Any
 
@@ -33,49 +34,67 @@ class MatchFinder:
         self._config = config
         self._semaphore = asyncio.Semaphore(concurrency.max_connections_per_host)
         self._batch_size = batch_size
+        self.inserted = 0
 
     async def find_matches_for_league(self, league_id: str) -> list[tuple[str, str]]:
         """Fetch match IDs for a single league using both Stratz and OpenDota."""
-        matches_data = []
+        match_ids: set[str] = set()
+        stratz_count = 0
+        opendota_count = 0
+        succeeded = True
         
         # Try Stratz First
         try:
-            st_matches = await self._stratz.fetch_matches_by_league(league_id, self._config.cutoff_date)
+            # League discovery fans out across many approved leagues. Respect the
+            # configured per-host concurrency so a large manifest does not burst
+            # hundreds of simultaneous STRATZ requests and lose results to 429s.
+            async with self._semaphore:
+                st_matches = await self._stratz.fetch_matches_by_league(
+                    league_id, self._config.cutoff_date
+                )
             for m in st_matches:
                 match_id = str(m.get("id", ""))
                 if match_id:
-                    matches_data.append({"id": match_id})
+                    match_ids.add(match_id)
+                    stratz_count += 1
         except Exception as e:
+            succeeded = False
             logger.warning("Failed to fetch matches for league %s from Stratz: %s", league_id, e)
             
         # Try OpenDota
         try:
             od_matches = await self._opendota.fetch_league_matches(int(league_id))
             cutoff_timestamp = int(datetime.fromisoformat(self._config.cutoff_date).timestamp())
+            if not od_matches:
+                for mid in await self._opendota.fetch_league_match_ids(int(league_id)):
+                    details = await self._opendota.fetch_match(int(mid))
+                    if details is None:
+                        succeeded = False
+                        continue
+                    if details.get('start_time') and details['start_time'] >= cutoff_timestamp:
+                        match_ids.add(str(mid))
+                        opendota_count += 1
             for m in od_matches:
                 start_time = m.get("start_time")
                 if start_time and start_time >= cutoff_timestamp:
                     match_id = str(m.get("match_id", ""))
                     if match_id:
-                        matches_data.append({"id": match_id})
+                        match_ids.add(match_id)
+                        opendota_count += 1
         except Exception as e:
+            succeeded = False
             logger.warning("Failed to fetch matches for league %s from OpenDota: %s", league_id, e)
 
-        new_matches = []
-        seen = set()
-        for match_entry in matches_data:
-            match_id = match_entry.get("id", "")
-            if not match_id or match_id in seen:
-                continue
-
-            seen.add(match_id)
-            # Only insert if not already present (avoid duplicates)
-            status = "pending"
-            new_matches.append((match_id, status, league_id))
+        new_matches = [(match_id, "pending", league_id) for match_id in sorted(match_ids)]
 
         if new_matches:
-            self._state_db.upsert_matches(new_matches)
-            logger.info("Registered %d matches for league %s", len(new_matches), league_id)
+            self.inserted += self._state_db.upsert_matches(new_matches) or 0
+        if succeeded:
+            self._state_db.record_discovery(str(league_id), self._config.cutoff_date, time.time())
+        logger.info(
+            "League %s match discovery: STRATZ=%d, OpenDota=%d, unique=%d",
+            league_id, stratz_count, opendota_count, len(match_ids),
+        )
 
         return new_matches
 
@@ -92,4 +111,5 @@ class MatchFinder:
                 total += len(result)
 
         logger.info("Total new matches registered: %d", total)
-        return total
+        logger.info("Discovered %d unique source IDs; inserted %d new matches", total, self.inserted)
+        return self.inserted

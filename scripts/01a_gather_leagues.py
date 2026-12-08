@@ -14,6 +14,7 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+import argparse
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
@@ -27,9 +28,11 @@ console = Console()
 
 
 def main() -> None:
-    config_path = "config.yaml"
-    if len(sys.argv) > 1:
-        config_path = sys.argv[1]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config", nargs="?", default="config.yaml")
+    parser.add_argument("--full-refresh", action="store_true", help="Rescan all historical data")
+    args = parser.parse_args()
+    config_path = args.config
 
     try:
         config = load_config(config_path)
@@ -38,7 +41,7 @@ def main() -> None:
         sys.exit(1)
 
     try:
-        asyncio.run(run_discovery_pipeline(config))
+        asyncio.run(run_discovery_pipeline(config, full_refresh=args.full_refresh))
     except KeyboardInterrupt:
         console.print("\n[bold yellow]Interrupted by user.[/bold yellow]")
         sys.exit(130)

@@ -202,7 +202,7 @@ class EndgameAnalysis:
                     method = "exact_endgame"
             pairs.sort(key=lambda entry: entry[1], reverse=team == 0)
             base = radiant if perspective == 0 else 1 - radiant
-            for hero, probability in pairs[:5]:
+            for hero, probability in pairs[:10]:
                 after = probability if perspective == 0 else 1 - probability
                 recommendations.append({"hero": search.model.hero_api_ids[hero - 1], "visits": 0,
                                         "team": perspective, "after": after, "delta_pp": 100 * (after - base)})
@@ -264,15 +264,16 @@ class DraftAnalysis:
         direction = 1 if team == 0 else -1
         ranked = sorted(children, key=lambda child: (child.visit_count, direction * child.score / child.visit_count,
                                                      child.prior_probability), reverse=True)
-        choices = [(int(child.get_move().sprint()), child.visit_count) for child in ranked[:5]]
-        if len(choices) < 5:
+        choices = [(int(child.get_move().sprint()), child.visit_count) for child in ranked[:10]]
+        if len(choices) < 10:
             with torch.inference_mode():
                 turn = torch.tensor([len(history)], device=search.device)
-                scores, heroes = search.model.policy_logits(search.drafts([history]), turn, search.patch).topk(5)
+                scores, heroes = search.model.policy_logits(search.drafts([history]), turn, search.patch).topk(
+                    min(10, len(search.moves)))
                 chosen = {hero for hero, _ in choices}
                 choices.extend((hero, 0) for hero, score in zip(heroes[0].tolist(), scores[0].tolist(), strict=True)
                                if hero not in chosen and score != float("-inf"))
-                choices = choices[:5]
+                choices = choices[:10]
         unseen = [hero for hero in [None, *(hero for hero, _ in choices)] if hero not in self.estimates]
         if unseen:
             continuations = [history if hero is None else (*history, hero) for hero in unseen]

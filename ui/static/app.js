@@ -179,10 +179,10 @@ function renderForecast() {
   if (result.method) {
     const label = result.method === "exact_endgame" ? "Exact endgame" : "One-ply";
     status.textContent = `${label} · ${result.evaluated.toLocaleString()} evaluated · ${result.seconds.toFixed(1)} s`;
-    return;
+  } else {
+    const reused = result.inherited_visits ? ` · ${result.inherited_visits.toLocaleString()} carried over` : "";
+    status.textContent = `${result.visits.toLocaleString()} tree visits · +${result.visits_added.toLocaleString()} latest${reused} · ${result.seconds.toFixed(1)} s`;
   }
-  const reused = result.inherited_visits ? ` · ${result.inherited_visits.toLocaleString()} carried over` : "";
-  status.textContent = `${result.visits.toLocaleString()} tree visits · +${result.visits_added.toLocaleString()} latest${reused} · ${result.seconds.toFixed(1)} s`;
   const order = result.recommendations.map(item => item.hero).join(",");
   if (list.dataset.order === order || pressingRecommendation || list.contains(document.activeElement)) return;
   list.dataset.order = order;
@@ -238,7 +238,7 @@ async function analyze() {
         renderForecast();
       }
     }
-    if (request === pending && (turn() || !result)) throw new Error("Analysis disconnected. Retry to start a new search.");
+    if (request === pending && !result) throw new Error("Analysis disconnected. Retry to start a new search.");
   } catch (failure) {
     if (request === pending && failure.name !== "AbortError") error = failure.message;
   } finally {

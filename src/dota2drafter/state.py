@@ -55,6 +55,8 @@ class StateDatabase:
                     FOREIGN KEY (league_id) REFERENCES leagues(id)
                 )
             """)
+            conn.execute("CREATE INDEX IF NOT EXISTS matches_status_created ON matches(status, created_at)")
+            conn.execute("CREATE TABLE IF NOT EXISTS discovery_cache (league_id TEXT PRIMARY KEY, checked_at REAL NOT NULL, cutoff TEXT NOT NULL)")
             conn.commit()
 
     @contextmanager
@@ -102,7 +104,7 @@ class StateDatabase:
             )
             return cursor.rowcount
 
-    def upsert_matches(self, matches: list[tuple[str, str, str | None]]) -> None:
+    def upsert_matches(self, matches: list[tuple[str, str, str | None]]) -> int:
         """Insert multiple match records if they do not already exist.
 
         Each tuple is (match_id, status, league_id).
@@ -113,6 +115,24 @@ class StateDatabase:
                    VALUES (?, ?, ?)""",
                 matches,
             )
+            return conn.total_changes
+
+    def insert_leagues(self, leagues: list[dict]) -> None:
+        with self._connection() as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO leagues (id, name, tier) VALUES (?, ?, ?)",
+                [(str(item['id']), item.get('name', ''), item.get('tier', 2)) for item in leagues],
+            )
+
+    def cached_discoveries(self, cutoff: str) -> dict[str, float]:
+        with self._connection() as conn:
+            return {r['league_id']: r['checked_at'] for r in conn.execute(
+                'SELECT league_id, checked_at FROM discovery_cache WHERE cutoff = ?', (cutoff,))}
+
+    def record_discovery(self, league_id: str, cutoff: str, checked_at: float) -> None:
+        with self._connection() as conn:
+            conn.execute('INSERT OR REPLACE INTO discovery_cache VALUES (?, ?, ?)',
+                         (str(league_id), checked_at, cutoff))
 
     def get_pending_matches(self, limit: int = 100) -> list[tuple[str, str]]:
         """Get pending matches for processing.
@@ -152,6 +172,14 @@ class StateDatabase:
                     "updated_at = CURRENT_TIMESTAMP WHERE match_id = ?",
                     (win_val, match_id),
                 )
+
+    def requeue_unsaved(self, saved_ids: set[str]) -> int:
+        """Requeue completed records whose draft is absent from saved batches."""
+        with self._connection() as conn:
+            completed = conn.execute("SELECT match_id FROM matches WHERE status = 'completed'")
+            missing = [(row['match_id'],) for row in completed if row['match_id'] not in saved_ids]
+            conn.executemany("UPDATE matches SET status = 'pending' WHERE match_id = ?", missing)
+            return len(missing)
 
     def mark_failed(self, match_id: str, error: str) -> None:
         """Mark a match as failed with an error message."""

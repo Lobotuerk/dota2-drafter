@@ -26,6 +26,12 @@ class OpenDotaClient:
         self._config = config
         self._last_request_time = 0.0
         self._lock = asyncio.Lock()
+        self._session: aiohttp.ClientSession | None = None
+
+    async def close(self) -> None:
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
 
     @retry(
         stop=stop_after_attempt(5),
@@ -42,11 +48,11 @@ class OpenDotaClient:
                 await asyncio.sleep(1.1 - elapsed)
             self._last_request_time = asyncio.get_event_loop().time()
 
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as session:
+        if self._session is None:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+        if self._session is not None:
             url = f"{self._config.base_url}/{endpoint}"
-            async with session.get(url) as resp:
+            async with self._session.get(url) as resp:
                 if resp.status == 429:
                     logger.warning("Rate limited by OpenDota API, waiting...")
                     await asyncio.sleep(self._config.retry_delay)
@@ -97,4 +103,8 @@ class OpenDotaClient:
             return await self._get(f"leagues/{league_id}/matches")
         except Exception as e:
             logger.warning("Failed to fetch matches for league %d from OpenDota: %s", league_id, e)
-            return []
+            raise
+
+    async def fetch_league_match_ids(self, league_id: int) -> list[int]:
+        """Fetch league IDs, including leagues absent from match summaries."""
+        return await self._get(f"leagues/{league_id}/matchIds")

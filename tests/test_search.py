@@ -694,3 +694,47 @@ def test_zero_step_padding_value():
     assert _ZERO_STEP[3] == 0.0
 
 
+def test_hierarchical_pikl_drafter_planning():
+    """Verify HierarchicalPiKLDrafter generates valid regularized Nash equilibrium recommendations."""
+    from dota2drafter.models.match_network import MatchNetwork
+    from dota2drafter.search.pikl_agent import HierarchicalPiKLDrafter
+
+    d_model = 32
+    num_heroes = 20
+    model = MatchNetwork(
+        d_model=d_model,
+        nhead=4,
+        num_layers=2,
+        dim_feedforward=64,
+        num_heroes=num_heroes,
+        player_input_dim=num_heroes * 2,
+    )
+    model.eval()
+
+    comfort = torch.randn(10, num_heroes * 2)
+    drafter = HierarchicalPiKLDrafter(
+        model=model,
+        comfort_matrix=comfort,
+        active_team=0,
+        k_candidates=5,
+        rollout_samples=5,
+        device="cpu",
+    )
+
+    x_draft = torch.zeros(1, 24, 4)
+    x_draft[0, :, 2] = -1.0
+
+    # Plan opening move (step 0: Dire ban)
+    recs = drafter.plan_step(x_draft, step=0)
+
+    assert len(recs) <= 5
+    assert len(recs) > 0
+    top = recs[0]
+    assert 1 <= top.hero_id <= num_heroes
+    assert 0.0 <= top.equilibrium_probability <= 1.0
+    # Probabilities should sum to approximately 1.0
+    total_prob = sum(r.equilibrium_probability for r in recs)
+    assert pytest.approx(total_prob, abs=1e-3) == 1.0
+
+
+

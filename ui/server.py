@@ -109,8 +109,8 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--iterations", type=int, default=128, help="Maximum visits per live update")
     parser.add_argument("--seconds", type=float, default=2.5, help="Search time limit per live update")
-    parser.add_argument("--strategy", choices=("endgame", "mcts"), default="endgame",
-                        help="Draft strategy for live recommendations")
+    parser.add_argument("--strategy", choices=("pikl", "endgame", "mcts"), default="pikl",
+                        help="Draft strategy for live recommendations (default: pikl)")
     args = parser.parse_args()
     if min(args.iterations, args.seconds, args.port) <= 0 or args.port > 65535:
         parser.error("Iterations, time budget and port must be positive, with port at most 65535")

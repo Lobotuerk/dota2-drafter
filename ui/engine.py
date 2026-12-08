@@ -123,7 +123,7 @@ class DraftSearch:
 
 class DraftEngine:
     def __init__(self, path: Path, hero_names: dict, device: str, iterations: int, seconds: float,
-                 *, strategy: str = "endgame"):
+                 *, strategy: str = "pikl"):
         self.device = torch.device(device)
         checkpoint = torch.load(path, weights_only=True, map_location=self.device)
         self.model = RoleAwareDrafter.from_checkpoint(checkpoint, sorted(map(int, hero_names)), self.device)
@@ -200,7 +200,24 @@ class EndgameAnalysis:
                     heroes, values, evaluated = exact
                     pairs = list(zip(heroes.tolist(), values.tolist(), strict=True))
                     method = "exact_endgame"
-            pairs.sort(key=lambda entry: entry[1], reverse=team == 0)
+                    pairs.sort(key=lambda entry: entry[1], reverse=team == 0)
+
+            if method != "exact_endgame":
+                # Policy-regularized Nash Equilibrium (piKL):
+                # Combines paired rollout lookahead with pro anchor policy prior
+                import numpy as np
+                tau = scores[scores.isfinite()].softmax(0).cpu().numpy()
+                q_arr = np.array([p[1] if team == 0 else (1.0 - p[1]) for p in pairs])
+                q_centered = q_arr - np.dot(tau, q_arr)
+                lam = 0.08  # KL regularization parameter
+                log_pi = (q_centered / lam) + np.log(tau + 1e-8)
+                pi_star = np.exp(log_pi - np.max(log_pi))
+                pi_star /= np.sum(pi_star)
+
+                pairs_pikl = [(cand, q_val, prob) for (cand, q_val), prob in zip(pairs, pi_star)]
+                pairs_pikl.sort(key=lambda entry: entry[2], reverse=True)
+                pairs = [(cand, q_val) for cand, q_val, prob in pairs_pikl]
+                method = "pikl"
             base = radiant if perspective == 0 else 1 - radiant
             for hero, probability in pairs[:10]:
                 after = probability if perspective == 0 else 1 - probability

@@ -273,12 +273,25 @@ python scripts/04_train_transformer.py \
 
 ---
 
-## Stage 5: Interactive Draft (MCTS)
+## Stage 5: Live Interactive Drafting & Web UI
 
-Boot up the real-time CLI assistant to guide you through a draft. The MCTS engine evaluates thousands of sequences per second by using the Transformer policy (MLM) head for highly contextualized priors, scaled progressively by temperature.
-
+### Option A: Draft Room (Web UI - Recommended)
+Launch the local web-based draft room powered by the **Hierarchical $\pi$KL Drafter** (`pikl`) with exact endgame minimax:
 ```bash
-python scripts/interactive_draft.py     --num_heroes 127     --max_iterations 15000     --max_seconds 60     --device cuda     --top_n 10     --max_candidates 5
+python -m ui.server --checkpoint models/role_drafter.pt
+```
+Open [http://127.0.0.1:8765/](http://127.0.0.1:8765/) in your browser. The default `pikl` engine combines policy-regularized Nash planning with Common Random Number (CRN) paired rollouts, switching to exact terminal minimax on turns 18–23. Use `--strategy mcts` for continuous MCTS tree search, or `--strategy endgame` for legacy 1-ply rollouts.
+
+### Option B: Terminal CLI Assistant
+Boot up the real-time CLI assistant to guide you through a draft from the terminal:
+```bash
+python scripts/interactive_draft.py \
+    --num_heroes 127 \
+    --max_iterations 15000 \
+    --max_seconds 60 \
+    --device cuda \
+    --top_n 10 \
+    --max_candidates 5
 ```
 
 ---

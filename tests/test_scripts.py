@@ -19,6 +19,7 @@ import torch
         "01d_add_custom_player.py",
         "01e_cleanup_unapproved.py",
         "01f_gather_high_pubs.py",
+        "01g_filter_pro_pubs.py",
         "02_train_embeddings.py",
         "03_train_rgcn.py",
         "04_train_transformer.py",
@@ -657,6 +658,70 @@ def test_train_embeddings_and_rgcn_pub_data_args():
 
     args_rgcn_no_pubs = train_rgcn.parse_args(args=["--no-include_pubs"])
     assert args_rgcn_no_pubs.include_pubs is False
+
+
+def test_filter_pro_pubs_execution(tmp_path: Path) -> None:
+    """Verify that filter_pro_pubs correctly identifies pro players and filters matches."""
+    import importlib
+    filter_mod = importlib.import_module("scripts.01g_filter_pro_pubs")
+
+    # 1. Create a mock drafts_batch_00001.pt with pro players 1001, 1002, 1003
+    draft_data = {
+        "x": torch.zeros(2, 24, 4),
+        "y": torch.tensor([1, 0]),
+        "match_ids": ["pro_1", "pro_2"],
+        "patch_ids": torch.tensor([22, 22]),
+        "radiant_players": [[1001, 1002, 0, 0, 0], [1003, 0, 0, 0, 0]],
+        "dire_players": [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+        "radiant_heroes": torch.zeros(2, 5),
+        "dire_heroes": torch.zeros(2, 5),
+    }
+    torch.save(draft_data, tmp_path / "drafts_batch_00001.pt")
+
+    # 2. Create a mock games_batch_00001.pt with 3 games:
+    # Match A: 2 pro players (1001, 1002) -> RETAIN
+    # Match B: 1 pro player (1003) -> DELETE
+    # Match C: 0 pro players -> DELETE
+    pub_data = {
+        "x": torch.zeros(3, 24, 4),
+        "y": torch.tensor([1, 0, 1]),
+        "match_ids": ["pub_keep", "pub_drop1", "pub_drop2"],
+        "patch_ids": torch.tensor([22, 22, 22]),
+        "positions": torch.zeros(3, 2, 5),
+        "radiant_players": [
+            [1001, 1002, 999, 998, 997],
+            [1003, 999, 998, 997, 996],
+            [999, 998, 997, 996, 995],
+        ],
+        "dire_players": [
+            [888, 887, 886, 885, 884],
+            [888, 887, 886, 885, 884],
+            [888, 887, 886, 885, 884],
+        ],
+        "radiant_heroes": torch.zeros(3, 5),
+        "dire_heroes": torch.zeros(3, 5),
+    }
+    torch.save(pub_data, tmp_path / "games_batch_00001.pt")
+
+    # Test Dry-Run
+    stats_dry = filter_mod.filter_pro_pubs(tmp_path, min_pro_players=2, dry_run=True)
+    assert stats_dry["total"] == 3
+    assert stats_dry["retained"] == 1
+    assert stats_dry["deleted"] == 2
+    # Verify original file untouched
+    assert (tmp_path / "games_batch_00001.pt").exists()
+
+    # Test Real Filtering and Re-chunking
+    stats_real = filter_mod.filter_pro_pubs(tmp_path, min_pro_players=2, chunk_size=2, dry_run=False)
+    assert stats_real["total"] == 3
+    assert stats_real["retained"] == 1
+    assert stats_real["deleted"] == 2
+
+    # Verify new file contains exactly the 1 retained match
+    new_batch = torch.load(tmp_path / "games_batch_00001.pt", weights_only=False)
+    assert len(new_batch["match_ids"]) == 1
+    assert new_batch["match_ids"][0] == "pub_keep"
+
 
 
 

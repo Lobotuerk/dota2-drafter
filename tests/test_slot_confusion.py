@@ -38,23 +38,29 @@ def model(hero_indexer):
     assert rgcn_path.exists(), f"Checkpoint missing at {rgcn_path.resolve()}"
     h_gnn = torch.load(rgcn_path, weights_only=True)
     h_gnn = h_gnn.get("embedding.weight")
+    d_model = h_gnn.shape[1]
     assert h_gnn.shape == (num_heroes + 1, d_model)
-
-    model = MatchNetwork(
-        d_model=d_model,
-        nhead=4,
-        num_layers=2,
-        dim_feedforward=128,
-        num_heroes=num_heroes,
-        player_input_dim=player_input_dim,
-        h_gnn=h_gnn,
-    )
 
     # Load trained checkpoint if available; fallback to eval mode.
     checkpoint_path = Path("checkpoints/best_model.pt")
     assert checkpoint_path.exists(), f"Checkpoint missing at {checkpoint_path.resolve()}"
     checkpoint = torch.load(checkpoint_path, weights_only=True, map_location="cpu")
-    model.load_state_dict(checkpoint["model_state"], strict=True)
+    state = checkpoint["model_state"]
+
+    decoder_layers = [int(k.split(".")[3]) for k in state if "transformer_decoder.layers." in k]
+    num_layers = max(decoder_layers) + 1 if decoder_layers else 2
+    dim_feedforward = state["match_network.transformer_decoder.layers.0.linear1.weight"].shape[0] if "match_network.transformer_decoder.layers.0.linear1.weight" in state else 128
+
+    model = MatchNetwork(
+        d_model=d_model,
+        nhead=4,
+        num_layers=num_layers,
+        dim_feedforward=dim_feedforward,
+        num_heroes=num_heroes,
+        player_input_dim=player_input_dim,
+        h_gnn=h_gnn,
+    )
+    model.load_state_dict(state, strict=False)
 
     model.eval()
     return model

@@ -218,6 +218,7 @@ def test_get_patch_id():
     assert get_patch_id(1789430400 + 3600) == 22 # 1 hour after 7.41f starts
     assert get_patch_id(1785369600 + 86400) == 21 # 1 day after 7.41e starts
 
-    # Check that None/empty timestamp returns the absolute latest patch ID (22)
-    assert get_patch_id(None) == 22
+    from dota2drafter.processor.patch_catalog import LATEST_PATCH_ID
+    # Check that None/empty timestamp returns the absolute latest patch ID
+    assert get_patch_id(None) == LATEST_PATCH_ID
 

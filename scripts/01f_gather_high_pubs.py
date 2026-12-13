@@ -98,6 +98,47 @@ def load_existing_match_ids(output_dir: Path) -> set[str]:
     return seen_ids
 
 
+def load_core_tournament_pros(
+    data_dir: Path,
+    min_appearances: int = 20,
+    target_patch: int | None = None,
+) -> set[int]:
+    """Extract verified core pro players with at least min_appearances in tournament drafts."""
+    from collections import Counter
+    pro_counts = Counter()
+    draft_files = sorted(data_dir.glob("drafts_batch_*.pt"))
+
+    for batch_file in draft_files:
+        try:
+            data = torch.load(batch_file, weights_only=False)
+            patch_ids = data.get("patch_ids", [])
+            radiant_players = data.get("radiant_players", [])
+            dire_players = data.get("dire_players", [])
+
+            for i in range(len(radiant_players)):
+                if target_patch is not None and len(patch_ids) > i:
+                    pid = patch_ids[i].item() if hasattr(patch_ids[i], "item") else patch_ids[i]
+                    if pid != target_patch:
+                        continue
+
+                for p in radiant_players[i]:
+                    val = p.item() if hasattr(p, "item") else p
+                    if val > 0:
+                        pro_counts[int(val)] += 1
+                for p in dire_players[i]:
+                    val = p.item() if hasattr(p, "item") else p
+                    if val > 0:
+                        pro_counts[int(val)] += 1
+        except Exception as exc:
+            logger.warning("Could not read %s: %s", batch_file.name, exc)
+
+    core_pros = {pid for pid, count in pro_counts.items() if count >= min_appearances}
+    # Fallback if too strict
+    if not core_pros:
+        core_pros = {pid for pid, count in pro_counts.items() if count >= 1}
+    return core_pros
+
+
 def process_pub_match(
     match_data: dict[str, Any],
     hero_indexer: HeroIndexer,
@@ -199,14 +240,18 @@ async def gather_high_pubs(
     limit: int = 5000,
     chunk_size: int | None = None,
     min_rank: int = 80,
-    min_patch: int | None = None,
+    min_patch: int | None = 21,
     target_patch: int | None = None,
     region: str = "europe",
     top_leaderboard: int = 3000,
     players_file: str = "players.txt",
     output_dir: str | None = None,
+    pro_mimetic: bool = True,
+    min_pro_players: int = 2,
+    max_pro_players: int = 6,
+    min_tournament_appearances: int = 20,
 ) -> None:
-    """Orchestrates gathering and batching high-rank public matches."""
+    """Orchestrates gathering and batching high-rank public matches with core pro filtering."""
     console.rule("[bold blue]Dota 2 High MMR Pubs Match Gather Pipeline[/bold blue]")
 
     config = load_config(config_path)
@@ -226,6 +271,12 @@ async def gather_high_pubs(
     console.print(f"Target New Matches: [cyan]{limit}[/cyan]")
     console.print(f"Minimum Rank: [cyan]{min_rank}[/cyan] (80 = Immortal)")
     console.print(f"Target Region: [cyan]{region.upper()}[/cyan]")
+    if pro_mimetic:
+        console.print(
+            f"Pro-Mimetic Mode: [bold green]ENABLED[/bold green] "
+            f"(Pros in Match: [cyan]{min_pro_players}..{max_pro_players}[/cyan], "
+            f"Min Tourney Games: [cyan]{min_tournament_appearances}[/cyan])"
+        )
     if allowed_server_ids:
         console.print(f"Allowed Server Region IDs: [cyan]{sorted(allowed_server_ids)}[/cyan]")
     if region_lower in REGION_DIVISIONS:
@@ -233,7 +284,7 @@ async def gather_high_pubs(
     if target_patch is not None:
         console.print(f"Target Patch ID: [cyan]{target_patch}[/cyan]")
     elif min_patch is not None:
-        console.print(f"Minimum Patch ID: [cyan]{min_patch}[/cyan]")
+        console.print(f"Minimum Patch ID: [cyan]{min_patch}[/cyan] (Patch 21 = 7.41e+)")
 
     hero_indexer = load_hero_indexer(out_dir)
     console.print(f"Loaded Hero Indexer with [green]{hero_indexer.get_contiguous_count()}[/green] heroes.")
@@ -250,42 +301,55 @@ async def gather_high_pubs(
     player_queue: deque[int] = deque()
     visited_players: set[int] = set()
     patch_counts: dict[int, int] = {}
+    core_pros: set[int] = set()
 
-    # 1. Seed from players.txt
-    file_players = parse_seed_players(players_file)
-    for pid in file_players:
-        if pid not in visited_players:
-            player_queue.append(pid)
-    console.print(f"Seeded [cyan]{len(file_players)}[/cyan] players from {players_file}.")
+    if pro_mimetic:
+        core_pros = load_core_tournament_pros(
+            out_dir,
+            min_appearances=min_tournament_appearances,
+            target_patch=None,
+        )
+        console.print(f"Extracted [cyan]{len(core_pros):,}[/cyan] verified core pro players.")
+        for pid in core_pros:
+            if pid not in visited_players:
+                player_queue.append(pid)
+    else:
+        # 1. Seed from players.txt
+        file_players = parse_seed_players(players_file)
+        for pid in file_players:
+            if pid not in visited_players:
+                player_queue.append(pid)
+        console.print(f"Seeded [cyan]{len(file_players)}[/cyan] players from {players_file}.")
 
-    # 2. Seed from Stratz leaderboards
+    # 2. Seed from Stratz leaderboards if not in pro_mimetic mode
     async with StratzClient(stratz_config) as client:
-        if region_lower in REGION_DIVISIONS:
-            div = REGION_DIVISIONS[region_lower]
-            console.print(f"Fetching top [cyan]{top_leaderboard}[/cyan] {div} leaderboard seeds...")
-            chunk_take = 500
-            for skip in range(0, top_leaderboard, chunk_take):
-                take = min(chunk_take, top_leaderboard - skip)
-                try:
-                    lead_players = await client.fetch_leaderboard_players(division=div, take=take, skip=skip)
-                    for p in lead_players:
-                        acc_id = p.get("steamAccountId")
-                        if acc_id and acc_id not in visited_players:
-                            player_queue.append(acc_id)
-                except Exception as e:
-                    console.print(f"[yellow]Warning: Could not fetch {div} leaderboard at skip {skip}: {e}[/yellow]")
-                    break
-        else:
-            divisions = ["AMERICAS", "EUROPE", "SE_ASIA", "CHINA"]
-            for div in divisions:
-                try:
-                    lead_players = await client.fetch_leaderboard_players(division=div, take=100, skip=0)
-                    for p in lead_players:
-                        acc_id = p.get("steamAccountId")
-                        if acc_id and acc_id not in visited_players:
-                            player_queue.append(acc_id)
-                except Exception as e:
-                    console.print(f"[yellow]Warning: Could not fetch leaderboard for {div}: {e}[/yellow]")
+        if not pro_mimetic:
+            if region_lower in REGION_DIVISIONS:
+                div = REGION_DIVISIONS[region_lower]
+                console.print(f"Fetching top [cyan]{top_leaderboard}[/cyan] {div} leaderboard seeds...")
+                chunk_take = 500
+                for skip in range(0, top_leaderboard, chunk_take):
+                    take = min(chunk_take, top_leaderboard - skip)
+                    try:
+                        lead_players = await client.fetch_leaderboard_players(division=div, take=take, skip=skip)
+                        for p in lead_players:
+                            acc_id = p.get("steamAccountId")
+                            if acc_id and acc_id not in visited_players:
+                                player_queue.append(acc_id)
+                    except Exception as e:
+                        console.print(f"[yellow]Warning: Could not fetch {div} leaderboard at skip {skip}: {e}[/yellow]")
+                        break
+            else:
+                divisions = ["AMERICAS", "EUROPE", "SE_ASIA", "CHINA"]
+                for div in divisions:
+                    try:
+                        lead_players = await client.fetch_leaderboard_players(division=div, take=100, skip=0)
+                        for p in lead_players:
+                            acc_id = p.get("steamAccountId")
+                            if acc_id and acc_id not in visited_players:
+                                player_queue.append(acc_id)
+                    except Exception as e:
+                        console.print(f"[yellow]Warning: Could not fetch leaderboard for {div}: {e}[/yellow]")
 
         console.print(f"Initial high-rank player queue: [bold green]{len(player_queue)}[/bold green] players.")
 
@@ -309,7 +373,7 @@ async def gather_high_pubs(
                     visited_players.add(current_player)
 
                     try:
-                        matches = await client.fetch_player_matches(current_player, take=50)
+                        matches = await client.fetch_player_matches(current_player, take=100)
                     except Exception as e:
                         logger.warning("Error fetching matches for player %s: %s", current_player, e)
                         await asyncio.sleep(2.0)
@@ -319,6 +383,13 @@ async def gather_high_pubs(
                         mid = str(m.get("id", ""))
                         if not mid or mid in existing_ids:
                             continue
+
+                        # Pro-mimetic filter: check if core pro players are in allowed density range
+                        if pro_mimetic:
+                            match_pids = {p.get("steamAccountId") for p in m.get("players", []) if p.get("steamAccountId")}
+                            num_pros = len(match_pids & core_pros)
+                            if num_pros < min_pro_players or num_pros > max_pro_players:
+                                continue
 
                         # Filter: must be ranked
                         lobby = m.get("lobbyType")
@@ -359,7 +430,8 @@ async def gather_high_pubs(
                         for p in m.get("players", []):
                             co_id = p.get("steamAccountId")
                             if co_id and co_id not in visited_players:
-                                player_queue.append(co_id)
+                                if not pro_mimetic or co_id in core_pros:
+                                    player_queue.append(co_id)
 
                         if total_collected >= limit:
                             break
@@ -440,8 +512,8 @@ def main() -> None:
     parser.add_argument(
         "--min_patch",
         type=int,
-        default=None,
-        help="Minimum patch ID to keep based on timestamp (optional)",
+        default=21,
+        help="Minimum patch ID to keep (default: 21 for 7.41e+ modern meta)",
     )
     parser.add_argument(
         "--patch_id",
@@ -454,6 +526,30 @@ def main() -> None:
         type=str,
         default="players.txt",
         help="File to seed player account IDs from (default: players.txt)",
+    )
+    parser.add_argument(
+        "--pro_mimetic",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Filter pub games to require core tournament pro players (default: True)",
+    )
+    parser.add_argument(
+        "--min_pro_players",
+        type=int,
+        default=2,
+        help="Minimum number of core pro players required per match (default: 2)",
+    )
+    parser.add_argument(
+        "--max_pro_players",
+        type=int,
+        default=6,
+        help="Maximum number of core pro players allowed per match (default: 6, avoids narrow cheese stacks)",
+    )
+    parser.add_argument(
+        "--min_tournament_appearances",
+        type=int,
+        default=20,
+        help="Minimum tournament drafts played to count as a core pro (default: 20)",
     )
     parser.add_argument(
         "--output_dir",
@@ -478,6 +574,10 @@ def main() -> None:
                 top_leaderboard=args.top_leaderboard,
                 players_file=args.players_file,
                 output_dir=args.output_dir,
+                pro_mimetic=args.pro_mimetic,
+                min_pro_players=args.min_pro_players,
+                max_pro_players=args.max_pro_players,
+                min_tournament_appearances=args.min_tournament_appearances,
             )
         )
     except KeyboardInterrupt:

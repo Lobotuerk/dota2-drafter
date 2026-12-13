@@ -1188,10 +1188,15 @@ class TransformerTrainer:
                 pass
 
         if pubs_loader is not None and len(pubs_loader) > 0:
-            logger.info("Stage 1 Phase 1: Pre-training Value Head on pub games (%d epochs, patience=%d)...", pub_epochs, pub_patience)
-            patience_counter = 0
-            best_pub_brier = float("inf")
-            best_pub_state = None
+            logger.info(
+                "Stage 1 Phase 1: Decoupled Self-Supervised Pretraining on pub games (Set-MLM, zero win-label leakage, %d epochs)...",
+                pub_epochs,
+            )
+            pub_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=min(pub_epochs, 20),
+                eta_min=1e-6,
+            )
 
             for epoch in range(1, pub_epochs + 1):
                 if hasattr(pubs_loader.dataset, "reshuffle_augmentations"):
@@ -1200,17 +1205,56 @@ class TransformerTrainer:
                 train_loss = 0.0
                 train_batches = 0
 
-                for batch_data in tqdm(pubs_loader, desc=f"Stage 1 [Pubs Pre-train] Epoch {epoch}/{pub_epochs}"):
+                for batch_data in tqdm(pubs_loader, desc=f"Stage 1 [Pubs SSL Pretrain] Epoch {epoch}/{pub_epochs}"):
                     x_batch = batch_data[0].to(self.device)
-                    y_batch = batch_data[2].to(self.device).squeeze(-1).float()
                     patch_batch = (
                         batch_data[3].to(self.device)
                         if len(batch_data) > 3 and batch_data[3] is not None
                         else None
                     )
 
-                    logits = self._forward_value(x_batch, patch_batch)
-                    loss = F.binary_cross_entropy_with_logits(logits, y_batch)
+                    match_net = getattr(self.model, "match_network", self.model)
+                    hero_indices = x_batch[:, :, 2]
+                    pure_hero_embeds = match_net.joint_embedding.get_pure_hero_embeddings(
+                        hero_indices,
+                        patch_ids=patch_batch,
+                        for_value=True,
+                    )
+
+                    head = match_net.set_transformer_head
+                    batch_size = x_batch.size(0)
+
+                    # Randomly select pick slots to mask (25% probability)
+                    masked_r = (torch.rand(batch_size, 5, device=self.device) < 0.25)
+                    masked_d = (torch.rand(batch_size, 5, device=self.device) < 0.25)
+                    empty_mask = (~masked_r.any(dim=-1)) & (~masked_d.any(dim=-1))
+                    if empty_mask.any():
+                        masked_r[empty_mask, 0] = True
+
+                    action_mask = (x_batch[:, :, 0] == 1.0) & (x_batch[:, :, 2] > 0.0)
+                    team = x_batch[:, :, 1]
+                    set_masks = head._get_set_pad_masks(action_mask, action_mask & False, team)
+
+                    true_r_heroes = head._extract_set(set_masks["r_pick_valid"], hero_indices.unsqueeze(-1).float(), 5).squeeze(-1).long()
+                    true_d_heroes = head._extract_set(set_masks["d_pick_valid"], hero_indices.unsqueeze(-1).float(), 5).squeeze(-1).long()
+
+                    valid_r_picks = ~set_masks["r_pick"]
+                    valid_d_picks = ~set_masks["d_pick"]
+                    eval_mask_r = masked_r & valid_r_picks
+                    eval_mask_d = masked_d & valid_d_picks
+
+                    r_logits, d_logits = head.forward_set_mlm(pure_hero_embeds, x_batch, eval_mask_r, eval_mask_d)
+
+                    loss = torch.tensor(0.0, device=self.device)
+                    terms = 0
+                    if eval_mask_r.any():
+                        loss = loss + F.cross_entropy(r_logits[eval_mask_r], true_r_heroes[eval_mask_r])
+                        terms += 1
+                    if eval_mask_d.any():
+                        loss = loss + F.cross_entropy(d_logits[eval_mask_d], true_d_heroes[eval_mask_d])
+                        terms += 1
+                    if terms > 0:
+                        loss = loss / terms
 
                     optimizer.zero_grad()
                     loss.backward()
@@ -1226,17 +1270,12 @@ class TransformerTrainer:
                     train_loss += loss.item()
                     train_batches += 1
 
+                pub_scheduler.step()
                 avg_train_loss = train_loss / max(train_batches, 1)
-                val_loss, val_metrics = self._validate_value(val_loader)
-                brier = val_metrics["brier_score"]
-                auc = val_metrics["roc_auc"]
-                p1_brier = val_metrics.get("p1_brier_score", brier)
-                p2_brier = val_metrics.get("p2_brier_score", brier)
-                p3_brier = val_metrics.get("p3_brier_score", brier)
 
                 logger.info(
-                    "Stage 1 Pubs Epoch %d/%d - Train BCE: %.4f - Val BCE: %.4f - Val Brier: %.4f (P1: %.4f | P2: %.4f | P3: %.4f) - Val AUC: %.4f",
-                    epoch, pub_epochs, avg_train_loss, val_loss, brier, p1_brier, p2_brier, p3_brier, auc,
+                    "Stage 1 Pubs SSL Epoch %d/%d - SSL Reconstruction Loss: %.4f",
+                    epoch, pub_epochs, avg_train_loss,
                 )
 
                 if wb is not None and wb.run is not None:
@@ -1244,33 +1283,11 @@ class TransformerTrainer:
                         {
                             "stage1_pub_epoch": epoch,
                             "stage1_pub/epoch": epoch,
-                            "stage1_pub/train_loss": avg_train_loss,
-                            "stage1_pub/val_loss": val_loss,
-                            "stage1_pub/val_brier": brier,
-                            "stage1_pub/val_p1_brier": p1_brier,
-                            "stage1_pub/val_p2_brier": p2_brier,
-                            "stage1_pub/val_p3_brier": p3_brier,
-                            "stage1_pub/val_auc": auc,
-                            "stage1_pub/val_acc": val_metrics.get("accuracy", 0.0),
+                            "stage1_pub/train_ssl_loss": avg_train_loss,
                         }
                     )
 
-                if brier < best_pub_brier - self.config.min_delta:
-                    best_pub_brier = brier
-                    patience_counter = 0
-                    best_pub_state = copy.deepcopy(self.model.state_dict())
-                else:
-                    patience_counter += 1
-                    if patience_counter >= pub_patience:
-                        logger.info("Stage 1 Phase 1 early stopping at epoch %d", epoch)
-                        break
-
-            if best_pub_state is not None:
-                self.model.load_state_dict(best_pub_state)
-                logger.info(
-                    "Restored best Stage 1 Phase 1 weights (Val Brier: %.4f) before Phase 2 fine-tuning.",
-                    best_pub_brier,
-                )
+            logger.info("Completed Stage 1 Phase 1 Decoupled SSL Pretraining on pub games.")
         else:
             logger.warning("No pub games DataLoader provided or empty; proceeding directly to draft games fine-tuning.")
 
@@ -1278,8 +1295,19 @@ class TransformerTrainer:
         draft_epochs = self.config.num_epochs
         weight = self.config.draft_sample_weight
         logger.info(
-            "Stage 1 Phase 2: Fine-tuning Value Head on draft games (%d epochs, sample_weight=%.1f)...",
+            "Stage 1 Phase 2: Fine-tuning Value Head on pro draft games (%d epochs, sample_weight=%.1f)...",
             draft_epochs, weight,
+        )
+        optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=self.config.learning_rate,
+            weight_decay=1e-2,
+        )
+        draft_patience = min(getattr(self.config, "patience", 4), 4)
+        draft_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=min(draft_epochs, 20),
+            eta_min=1e-6,
         )
         patience_counter = 0
         best_brier = float("inf")
@@ -1302,7 +1330,9 @@ class TransformerTrainer:
                 )
 
                 logits = self._forward_value(x_batch, patch_batch)
-                raw_loss = F.binary_cross_entropy_with_logits(logits, y_batch)
+                eps_smooth = 0.10
+                y_smooth = y_batch * (1.0 - 2.0 * eps_smooth) + eps_smooth
+                raw_loss = F.binary_cross_entropy_with_logits(logits, y_smooth)
                 loss = weight * raw_loss
 
                 optimizer.zero_grad()
@@ -1319,6 +1349,7 @@ class TransformerTrainer:
                 train_loss += raw_loss.item()
                 train_batches += 1
 
+            draft_scheduler.step()
             avg_train_loss = train_loss / max(train_batches, 1)
             self.metrics.train_losses.append(avg_train_loss)
 
@@ -1387,7 +1418,7 @@ class TransformerTrainer:
                 logger.info("  [checkpoint] Saved best Stage 1 Value Head at epoch %d (Brier=%.4f, AUC=%.4f)", epoch, brier, auc)
             else:
                 patience_counter += 1
-                if patience_counter >= self.config.patience:
+                if patience_counter >= draft_patience:
                     logger.info("Stage 1 Phase 2 early stopping at epoch %d", epoch)
                     break
 

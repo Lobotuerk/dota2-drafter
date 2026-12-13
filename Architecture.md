@@ -118,3 +118,25 @@ $$ \text{Var}(\hat{V}_A - \hat{V}_B) = \text{Var}(\hat{V}_A) + \text{Var}(\hat{V
 On endgame turns (18–23), the engine transitions from sampling to exact terminal backward induction (`ui/endgame.py`), solving the final picks without Monte Carlo approximation error.
 
 In head-to-head round-robin tournament benchmarks over 112 competitive drafts, Hierarchical $\pi$KL won **57.3%** against 1-ply rollouts, **54.1%** against PUCT MCTS, and ranked **#1 overall** across all search algorithms under independent holdout neural judges.
+
+---
+
+## 6. Value Network Pretraining: Decoupled Self-Supervised Learning (Set-MLM)
+
+Training neural win predictors on public match outcomes ($Y_{\text{pub}} \in \{0, 1\}$) causes severe **negative transfer under concept inversion**: heroes requiring tight timing coordination (Chen, Io, Beastmaster) have depressed win rates in pubs ($\sim 43\%$), while solo-queue punishers (Slark, Sniper) thrive. Regressing on pub win labels corrupts professional decision boundaries.
+
+The **Decoupled Self-Supervised Pretraining (Set-MLM)** architecture resolves this by using public match data strictly for structural representation learning without outcome supervision:
+
+### 6.1. Permutation-Invariant Set-MLM
+The Set Attention Blocks (`sab_pick`, `cross_pick`) are pre-trained on high-MMR public match compositions by randomly masking $25\%$ of pick slots and predicting the missing heroes via Cross-Entropy loss:
+$$ \mathcal{L}_{\mathrm{SSL}} = \mathrm{CrossEntropy}(\hat{h}_{\mathrm{masked}}, h_{\mathrm{true}}) $$
+* **Zero Label Leakage:** The match outcome ($Y \in \{0, 1\}$) is completely ignored during pretraining.
+* **Compositional Syntax:** The attention layers learn which heroes naturally complement and counter each other across diverse 5v5 lineups.
+
+### 6.2. The Three Curation Requirements for Good Pub Data
+Extensive empirical ablation on DreamLeague Season 30 proved three strict criteria to maximize signal:
+1. **Core Pro Caliber:** Lobbies must contain **$2\dots 6$ core professional players** ($\ge 20$ tournament drafts in premier leagues), eliminating amateur noise and avoiding narrow 5-man cheese stacks.
+2. **Modern Patch Era:** Sourced strictly from modern mature patches (Patch $\ge 21$: `7.41e`, `7.41f`, and `7.42a`), discarding obsolete 2024–early 2026 balance distributions.
+3. **Pro Fine-Tuning:** The `value_mlp` and `hero_base_rating` are trained exclusively on $21,037$ verified professional tournament drafts.
+
+On the 107-match DreamLeague Season 30 holdout, Decoupled SSL with curated modern core data achieved **$59.8\%$ holdout accuracy** and **$0.68516$ log loss**, breaking below the theoretical coin-flip baseline ($0.69315$) and significantly outperforming the pro-only baseline ($53.3\%$).

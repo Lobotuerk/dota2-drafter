@@ -157,10 +157,13 @@ python scripts/01f_gather_high_pubs.py \
     --region europe \
     --output_dir data
 
-# 5. Clean unapproved leagues and mathematically re-chunk the dataset uniformly
+# 5. Filter public matches to retain only high-signal games with >= 2 tournament pro players
+python scripts/01g_filter_pro_pubs.py --min_pro_players 2
+
+# 6. Clean unapproved leagues and mathematically re-chunk the dataset uniformly
 python scripts/01e_cleanup_unapproved.py
 
-# 6. Build player comfort vectors based on pro tournament matches
+# 7. Build player comfort vectors based on pro tournament matches
 python scripts/01c_build_comfort.py
 ```
 

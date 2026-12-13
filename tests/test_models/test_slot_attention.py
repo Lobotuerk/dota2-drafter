@@ -229,7 +229,17 @@ def test_slot_attention_training_gradient():
     total_loss.backward()
 
     # All parameters involved in the forward path should have gradients
-    # (w_patch, film_gamma, film_beta are only used when patch_ids is provided)
+    # (w_patch, film_gamma, film_beta are only used when patch_ids is provided; set_mlm/mask_token are for forward_set_mlm)
     for name, param in model.named_parameters():
-        if param.requires_grad and "w_patch" not in name and "film_" not in name:
+        if param.requires_grad and "w_patch" not in name and "film_" not in name and "set_mlm" not in name and "mask_token" not in name:
             assert param.grad is not None, f"No gradient for {name}"
+
+    # Verify set_mlm and mask_token receive gradients in forward_set_mlm
+    head = getattr(model, "match_network", model).set_transformer_head
+    masked_r = torch.zeros(batch_size, 5, dtype=torch.bool)
+    masked_d = torch.zeros(batch_size, 5, dtype=torch.bool)
+    masked_r[:, 0] = True
+    r_logits, d_logits = head.forward_set_mlm(torch.randn(batch_size, 24, d_model), x_draft, masked_r, masked_d)
+    r_logits.sum().backward()
+    assert head.set_mlm_head.weight.grad is not None
+    assert head.mask_token.grad is not None

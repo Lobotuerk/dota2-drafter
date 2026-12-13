@@ -664,3 +664,38 @@ def test_set_transformer_head_value_mlp_dim():
     # Verify value_mlp input dimension is 4*d_model
     assert head.value_mlp[0].in_features == 4 * d_model
 
+
+def test_set_transformer_head_forward_set_mlm_and_antisymmetry():
+    """Verify Set-MLM reconstruction projection and exact zero-sum anti-symmetry."""
+    d_model = 32
+    num_heroes = 120
+    head = SetTransformerHead(d_model=d_model, dim_feedforward=64, dropout=0.0, num_heroes=num_heroes)
+    head.eval()
+
+    embeds = torch.randn(2, 24, d_model)
+    x_draft_r = torch.zeros(2, 24, 4)
+    for i in range(5):
+        x_draft_r[:, i, :] = torch.tensor([1.0, 0.0, float(i + 1), float(i)])
+        x_draft_r[:, i + 5, :] = torch.tensor([1.0, 1.0, float(i + 6), float(i + 5)])
+
+    # 1. Test forward_set_mlm
+    masked_r = torch.zeros(2, 5, dtype=torch.bool)
+    masked_d = torch.zeros(2, 5, dtype=torch.bool)
+    masked_r[:, 1] = True  # Mask second pick of Radiant
+    masked_d[:, 3] = True  # Mask fourth pick of Dire
+
+    r_logits, d_logits = head.forward_set_mlm(embeds, x_draft_r, masked_r, masked_d)
+    assert r_logits.shape == (2, 5, num_heroes + 1)
+    assert d_logits.shape == (2, 5, num_heroes + 1)
+    assert torch.all(torch.isfinite(r_logits))
+    assert torch.all(torch.isfinite(d_logits))
+
+    # 2. Test exact zero-sum anti-symmetry: V(R, D) == -V(D, R)
+    x_draft_d = x_draft_r.clone()
+    x_draft_d[:, :5, 1] = 1.0   # Radiant picks now Dire
+    x_draft_d[:, 5:10, 1] = 0.0 # Dire picks now Radiant
+
+    l1 = head(embeds, x_draft_r)
+    l2 = head(embeds, x_draft_d)
+    assert torch.allclose(l1, -l2, atol=1e-5), f"V(R, D) must equal -V(D, R), got diff {l1 + l2}"
+

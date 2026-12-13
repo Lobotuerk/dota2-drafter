@@ -132,14 +132,15 @@ def train_and_eval_hybrid(
             terms = 0
             if eval_r.any(): loss = loss + F.cross_entropy(r_logits[eval_r], true_r[eval_r]); terms += 1
             if eval_d.any(): loss = loss + F.cross_entropy(d_logits[eval_d], true_d[eval_d]); terms += 1
-            if terms > 0: loss = loss / terms
-            ssl_optimizer.zero_grad()
-            loss.backward()
-            ssl_optimizer.step()
+            if terms > 0:
+                loss = loss / terms
+                ssl_optimizer.zero_grad()
+                loss.backward()
+                ssl_optimizer.step()
 
     # 2. Phase 2: Pro Fine-Tuning - Learns non-linear residual over linear anchor
     train_x, train_y = train_pro[0].to(device), train_pro[1].to(device)
-    lin_train = linear_train_logits.to(device)
+    lin_train = linear_train_logits.detach().to(device)
     optimizer = torch.optim.AdamW(list(head.parameters()) + list(embed_table.parameters()), lr=3e-4, weight_decay=1e-2)
 
     head.train()

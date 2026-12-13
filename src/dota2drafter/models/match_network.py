@@ -91,6 +91,17 @@ class SetTransformerHead(nn.Module):
             nn.Linear(dim_feedforward, 1),
         )
 
+        # Wide (Linear Pairwise) Branch for exact calibration and memorization
+        self.num_pairs = num_heroes * (num_heroes - 1) // 2
+        self.ally_pair_weights = nn.Embedding(self.num_pairs + 1, 1, padding_idx=0)
+        self.counter_pair_weights = nn.Embedding(self.num_pairs + 1, 1, padding_idx=0)
+        nn.init.zeros_(self.ally_pair_weights.weight)
+        nn.init.zeros_(self.counter_pair_weights.weight)
+
+        # Learnable gating scale between wide linear anchor and deep neural residual
+        self.alpha_scale = nn.Parameter(torch.tensor(0.15))
+        self.register_buffer("pair_slots", torch.triu_indices(5, 5, offset=1), persistent=False)
+
         # Self-Supervised Set-MLM Auxiliary Projection (Hero token reconstruction)
         self.set_mlm_head = nn.Linear(d_model, num_heroes + 1)
         self.mask_token = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
@@ -281,20 +292,53 @@ class SetTransformerHead(nn.Module):
         # Anti-Symmetric Zero-Sum Value: V(R, D) = phi(u_R) - phi(u_D) = -V(D, R)
         neural_logit = (self.value_mlp(u_r) - self.value_mlp(u_d)).squeeze(-1)
 
-        # Additive hero base rating grounding: sum(base_r) - sum(base_d)
-        hero_indices = x_draft[:, :, 2].clamp(min=0, max=self.num_heroes).long()
-        ratings = self.hero_base_rating(hero_indices).squeeze(-1)
+        # Wide (Linear Pairwise) Branch: base rates + ally pairs + counter pairs
+        z_wide = self._compute_wide_logits(x_draft, r_pick_valid, d_pick_valid)
 
-        r_base = (ratings * r_pick_valid.float()).sum(dim=-1)
-        d_base = (ratings * d_pick_valid.float()).sum(dim=-1)
-        base_logit = r_base - d_base
-
-        raw_logits = base_logit + neural_logit
+        # Wide & Deep Residual Fusion: z_wide + alpha * z_deep
+        raw_logits = z_wide + self.alpha_scale * neural_logit
 
         # Soft logit bounding to realistic competitive draft limits [-C, +C] (C=1.25)
         c = 1.25
         logits = c * torch.tanh(raw_logits / c)
         return logits
+
+    def _compute_wide_logits(
+        self,
+        x_draft: torch.Tensor,
+        r_pick_valid: torch.Tensor,
+        d_pick_valid: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute exact zero-sum anti-symmetric linear base, ally-pair, and counter-pair logits."""
+        hero_indices = x_draft[:, :, 2].clamp(min=0, max=self.num_heroes).long()
+        rp = self._extract_set(r_pick_valid, hero_indices.unsqueeze(-1).float(), 5).squeeze(-1).long()
+        dp = self._extract_set(d_pick_valid, hero_indices.unsqueeze(-1).float(), 5).squeeze(-1).long()
+
+        device = x_draft.device
+        ps = self.pair_slots.to(device)
+
+        def _pairs(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            lo, hi = torch.minimum(a, b) - 1, torch.maximum(a, b) - 1
+            valid = (lo >= 0) & (hi > lo)
+            idx = (hi * (hi - 1) // 2 + lo).clamp_min(0) + 1
+            return idx * valid.long(), valid
+
+        # 1. Base ratings: sum(base_r) - sum(base_d)
+        r_base = self.hero_base_rating(rp).squeeze(-1).sum(dim=-1)
+        d_base = self.hero_base_rating(dp).squeeze(-1).sum(dim=-1)
+
+        # 2. Ally pairs: sum(ally_r) - sum(ally_d)
+        r_pair_idx, r_valid = _pairs(rp[:, ps[0]], rp[:, ps[1]])
+        d_pair_idx, d_valid = _pairs(dp[:, ps[0]], dp[:, ps[1]])
+        r_ally = (self.ally_pair_weights(r_pair_idx).squeeze(-1) * r_valid.float()).sum(dim=-1)
+        d_ally = (self.ally_pair_weights(d_pair_idx).squeeze(-1) * d_valid.float()).sum(dim=-1)
+
+        # 3. Cross counter pairs: sum(sgn(r, d) * counter)
+        cross_idx, cross_valid = _pairs(rp[:, :, None], dp[:, None, :])
+        ordering = (2 * (rp[:, :, None] < dp[:, None, :]).long() - 1).float()
+        counter = (self.counter_pair_weights(cross_idx).squeeze(-1) * ordering * cross_valid.float()).sum(dim=(1, 2))
+
+        return (r_base - d_base) + (r_ally - d_ally) + counter
 
     def forward_set_mlm(
         self,
